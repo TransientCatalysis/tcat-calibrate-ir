@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tcat-calibrate-ir"
+version = "0.1.0"
+description = "tcat-calibrate-ir: Raw single-beam IR spectra to absorbance (sensor_model=ir-absorbance), and absorbance plus a band model-spec to per-band areas, widths, centres and resolution scores versus time (sensor_model=ir-band-area) -- the transient-IR calibration chain."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+# The tool standard for the SDK and declarations, the data standard for the
+# records, and tcat-spectra for every number. tcat-* siblings are on GitHub,
+# not PyPI -- install them from git first (CI shows the order), or editable
+# from a checkout. Deliberately NOT tcat-kinetics: this tool reads its inputs
+# through tcat_spectra, so a kinetics fix never re-hashes an IR artifact.
+dependencies = [
+    "tcat-tool-standard>=0.6",
+    "tcat-data-standard>=0.5",
+    "tcat-spectra>=0.1",
+]
+
+[project.optional-dependencies]
+fit = ["tcat-spectra[fit]"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+# A competing implementation of a declared tool takes a suffix and registers
+# beside the canonical one in the hub declaration's `implementations`;
+# tcat-conform takes --as to say which declaration is implemented.
+tcat-calibrate-ir = "tcat_calibrate_ir.cli:calibrate_main"
+
+[project.urls]
+Homepage = "https://github.com/TransientCatalysis/tcat-calibrate-ir"
+"Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
+"Library" = "https://github.com/TransientCatalysis/tcat-spectra"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "conformance: runs tcat-conform against the installed command",
+    "needs_data: requires the private tcat-data-psu-ir spoke checked out beside this repository",
+    "slow: a full-campaign run against real data; tens of seconds to minutes",
+]

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "tcat-calibrate-ir -- transient kinetics spoke"
+abstract: >-
+  tcat-calibrate-ir. Replace this with what this spoke implements and which declared tool it conforms to.
+type: software
+version: 0.1.0
+date-released: "2026-09-22"
+license: MIT
+repository-code: "https://github.com/TransientCatalysis/tcat-calibrate-ir"
+keywords:
+  - catalysis
+  - transient kinetics
+authors:
+  - family-names: Medford
+    given-names: A. J.
+    affiliation: Georgia Institute of Technology
+    orcid: "https://orcid.org/0000-0001-8311-9581"
+references:
+  - type: software
+    title: "tcat-tool-standard"
+    version: "0.5.0"
+    repository-code: "https://github.com/TransientCatalysis/tcat-tool-standard"
+    notes: "The analysis hub whose tool contract this spoke conforms to."

@@ -1,0 +1,18 @@
+{
+  "standard_version": "0.8.0",
+  "spoke_id": "tcat-calibrate-ir",
+  "kind": "analysis",
+  "name": "tcat-calibrate-ir",
+  "stewards": [
+    {
+      "name": "A. J. Medford",
+      "institution": "Georgia Institute of Technology",
+      "role": "analysis_owner",
+      "github": "ajmedford",
+      "orcid": "0000-0001-8311-9581"
+    }
+  ],
+  "maturity": {
+    "rung": "working"
+  }
+}

@@ -1,0 +1,180 @@
+name: conform
+
+# `tcat-conform` is the gate, and it must be a REQUIRED STATUS CHECK or
+# "conforms to the contract" is a claim rather than a fact.
+#
+# You should not have to arrange that yourself: the org applies a ruleset to
+# `tcat-*` repositories requiring the `conform` job. If `main` here is
+# unprotected, open an issue on the `.github` repository rather than hunting
+# through settings you may not have rights to.
+#
+# The JOB NAME below is what that ruleset names. Renaming it silently stops this
+# repository being gated, with no error anywhere.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the hub and this spoke
+        # The hub is PRIVATE, and a workflow's automatic GITHUB_TOKEN is scoped
+        # to the repository it runs in -- it cannot read another private repo in
+        # the same org, on any plan, however many people are members. So this
+        # needs an org-level secret named TCAT_HUB_TOKEN (a fine-grained PAT or a
+        # GitHub App token with read access to the org's repositories).
+        #
+        # Org-level, deliberately: a new spoke then inherits it with no setup,
+        # which is the whole point -- the person creating a spoke is exactly the
+        # person who will not have org-admin rights.
+        #
+        # When the hub goes public this whole dance collapses to a plain pip
+        # install and the secret can be deleted.
+        env:
+          HUB_TOKEN: ${{ secrets.TCAT_HUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+
+          # The data standard FIRST, and from git: the hub depends on it, it is
+          # not on PyPI, and pip cannot resolve it from a dependency line alone.
+          # It is public, so this needs no credentials -- which is why the
+          # failure it caused looked like a token problem and was not.
+          python -m pip install \
+            "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
+
+          if [ -n "${HUB_TOKEN:-}" ]; then
+            HUB="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git"
+          else
+            HUB="https://github.com/TransientCatalysis/tcat-tool-standard.git"
+          fi
+          if ! python -m pip install "git+${HUB}@main"; then
+            if [ -z "${HUB_TOKEN:-}" ]; then
+              echo "::error::could not install tcat-tool-standard. It is private, and no"
+              echo "::error::TCAT_HUB_TOKEN secret is available to this repository."
+              echo "::error::An org admin needs to add it as an ORGANIZATION secret,"
+              echo "::error::or the hub needs to be public. See COLLABORATION.md."
+            else
+              echo "::error::could not install tcat-tool-standard. TCAT_HUB_TOKEN IS set,"
+              echo "::error::so this is NOT an access problem -- read the pip output"
+              echo "::error::above for the real cause. Guessing at a cause the log"
+              echo "::error::does not support is how an afternoon disappears."
+            fi
+            exit 1
+          fi
+          # The library every number comes from; private, same token scope as the hub.
+          python -m pip install "git+${HUB%/tcat-tool-standard.git}/tcat-spectra.git@main"
+          python -m pip install -e ".[fit,dev]"
+
+      - name: Test
+        run: python -m pytest -q -m "not slow and not needs_data"
+
+      - name: Conform
+        # Black-box: runs the installed command and inspects behaviour. A Rust or
+        # MATLAB implementation would be checked by this exact step.
+        run: tcat-conform tcat-calibrate-ir --as tcat-calibrate
+
+      - name: The declaration we implement still exists and still matches
+        # Catches the hub renaming a tool, or changing which parameters are hashed,
+        # without this spoke noticing. Drift here is invisible until a cache
+        # returns something stale.
+        run: |
+          tcat-tools show tcat-fit >/dev/null
+          python - <<'PY'
+          from tcat_tool.declare import hashed_parameters
+          declared = set(hashed_parameters("tcat-fit"))
+          print("declared hashed parameters:", sorted(declared))
+          assert declared, "the declaration lists no hashed parameters -- that cannot be right"
+          PY
+
+      - name: Every command this spoke installs is conformance-checked
+        # The structural version of the check above, rather than one more
+        # hardcoded command name.
+        #
+        # The `tcat-conform` line was written once, by hand, against the
+        # template's example tool. A spoke created from this template renames its
+        # package and its commands and does NOT think to edit a workflow -- so
+        # the gate goes on checking a command that no longer exists, or stops
+        # covering one that does, and either way it reports success.
+        #
+        # So: read the entry points this spoke actually installs, read the
+        # conform lines in this file, and require that they agree.
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys, tomllib
+
+          project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          installed = set(project.get("project", {}).get("scripts", {}))
+          workflow = pathlib.Path(".github/workflows/conform.yml").read_text()
+          # Angle brackets mean the match came from this step's own error text
+          # rather than from a real command line -- the check reading its own
+          # documentation, which it did on the first run.
+          checked_commands = {
+              c
+              for c, _ in re.findall(r"tcat-conform\s+(\S+)\s+--as\s+(\S+)", workflow)
+              if "<" not in c and ">" not in c
+          }
+
+          missing = installed - checked_commands
+          stale = checked_commands - installed
+          if missing:
+              print(f"::error::these commands are installed but never conformance-checked: {sorted(missing)}")
+          if stale:
+              print(f"::error::these commands are conformance-checked but not installed: {sorted(stale)}")
+          if missing or stale:
+              print("Add or remove `tcat-conform <command> --as <declared-tool>` lines above.")
+              sys.exit(1)
+          print(f"all {len(installed)} installed command(s) are conformance-checked")
+          PY
+
+      - name: The fingerprint index is current
+        # Since contract 0.2.0 identity derives from the SOURCE: the artifact id
+        # hashes <version>+<digest8>, computed at run time. This file does not
+        # gate identity; it is the INDEX from a digest found in an artifact's
+        # provenance back to the commit that produced it, per package. A stale
+        # index cannot answer that, so re-run `tcat-spoke fingerprint` in any
+        # commit that touches src/.
+        run: tcat-spoke fingerprint --check .
+
+      - name: The spoke is configured, not merely created
+        # Nothing used to verify that the template placeholders had been filled
+        # in. In THIS repository the check inverts and asserts they are still
+        # present, because a template whose placeholders got filled is broken for
+        # everyone who creates a repository from it.
+        run: |
+          tcat-spoke check .
+          tcat-spoke codeowners --check .
+
+      - name: Sandbox is not packaged
+        # A half-finished idea must not become an installed dependency of
+        # something that ships.
+        #
+        # RUN FROM OUTSIDE THE REPOSITORY. From the repo root, `sandbox/` is
+        # found as an implicit namespace package via the current directory --
+        # whether or not it is installed -- so the check answered a different
+        # question than it asked and could never pass. It had never actually run:
+        # every CI job died at the install step before reaching it.
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import importlib.util
+          spec = importlib.util.find_spec("sandbox")
+          assert spec is None, (
+              f"sandbox/ is importable from the installed environment ({spec}). "
+              "Keep it outside src/ and out of [project.scripts]."
+          )
+          print("sandbox is not importable from the installed environment, as intended")
+          PY
