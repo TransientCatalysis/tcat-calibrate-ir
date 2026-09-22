@@ -221,6 +221,19 @@ def _tool_block() -> dict:
             "conforming": True, "libraries": CALIBRATE.identity.libraries_record()}
 
 
+def _entries(workdir: Path, names: list[str], **extra_by_name) -> list[dict]:
+    """Manifest entries for the files this artifact holds. A derived dataset's
+    ``files`` must be non-empty and checksummed like any other: the bytes beside
+    the document are what a reader fetches, so they are described the same way."""
+    from tcat_data import ManifestEntry
+
+    out = []
+    for name in names:
+        extra = extra_by_name.get(name.replace(".", "_"), {})
+        out.append(ManifestEntry.from_file(workdir / name, repo_root=workdir, **extra).to_dict())
+    return out
+
+
 def _provenance(document: dict, ctx: RunContext) -> dict:
     return {
         **document.get("provenance", {}),
@@ -303,7 +316,8 @@ def _absorbance(ctx: RunContext, routed) -> None:
         out, uncertainty={"kind": "none", "noise_model": {"family": "unknown",
                           "notes": "Propagated from single-beam intensities whose noise the export does not state."}},
         notes="Decadic absorbance against the cited reference spectrum; NO baseline applied.")
-    derived["files"] = []
+    derived["files"] = _entries(ctx.workdir, ["absorbance.zarr.zip"],
+                                absorbance_zarr_zip={"format": "zarr", "shape": list(out.shape)})
     derived["corrections_applied"] = list(document.get("corrections_applied") or []) + [{
         "name": CORRECTION_ABSORBANCE,
         "description": "A = -log10(I / I0) against the reference single-beam spectrum the cited ir_reference "
@@ -492,7 +506,8 @@ def _band_areas(ctx: RunContext, routed) -> None:
     derived["layer"] = "derived"
     derived["dataset_id"] = f"{document['dataset_id']}-bands"
     derived["channels"] = channels
-    derived["files"] = []
+    derived["files"] = _entries(ctx.workdir, ["band_areas.csv"],
+                                band_areas_csv={"format": "csv", "rows": int(len(frames))})
     tb = dict(document.get("time_base") or {})
     if tb:
         tb["n_samples"] = int(len(frames))
@@ -587,18 +602,25 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     ctx.log(f"FD audit on frames {audit_frames}: {source} "
             f"(worst relative gap {max(a['rel_gap'] for a in audit.values()):.2e})")
 
+    # Full resolution for every frame is 1999 x 7 x 778 doubles = 87 MB and does
+    # not compress (measured 82 MB): keep it for every 20th frame, keep the frame
+    # mean at full resolution, and keep the 25 cm-1 bins for every frame.
+    keep = np.arange(0, F, 20)
     write_arrays(ctx.workdir / "sensitivity.zarr.zip", {
         "d_area_d_eta": d_eta,
-        "d_area_d_absorbance": d_A,
-        "d_area_d_absorbance_binned": binned,
+        "d_area_d_absorbance_sampled": d_A[keep].astype(np.float32),
+        "sampled_frames": keep,
+        "d_area_d_absorbance_mean": d_A.mean(axis=0),
+        "d_area_d_absorbance_binned": binned.astype(np.float32),
         "bin_edges_cm1": edges,
         "wavenumber_cm-1": wn,
         "masked_hessian_condition": cond,
         "free_columns": free.astype(np.int8),
         **extra,
     }, {"what": "Implicit-function sensitivities of every band area in every fitted frame. "
-                "d_area_d_absorbance[f, j, nu] is d(area_j)/d(A(nu)) for frame f; a reference-spectrum "
-                "error dlog10(I0(nu)) enters as +dA(nu), so it is also d(area)/d(log10 I0). "
+                "d_area_d_absorbance_*[.., j, nu] is d(area_j)/d(A(nu)): binned to 25 cm-1 for every frame, "
+                "at full resolution for the frame mean and for every 20th frame (sampled_frames). A reference-"
+                "spectrum error dlog10(I0(nu)) enters as +dA(nu), so it is also d(area)/d(log10 I0). "
                 f"jacobian_source: {source}."})
     return {
         "method": "ift",
