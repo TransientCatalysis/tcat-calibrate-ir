@@ -536,11 +536,11 @@ def _band_areas(ctx: RunContext, routed) -> None:
 
 def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper) -> dict:
     """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames."""
-    from tcat_spectra._jax import jax, jnp
-    from tcat_spectra.baseline import asls, rubberband_support
+    from tcat_spectra.baseline import rubberband_support
     from tcat_spectra.bandfit import fit_frames_trf
     from tcat_spectra.container import write_arrays
-    from tcat_spectra.sensitivity import batched_area_sensitivities, fd_refit_check, verdict
+    from tcat_spectra.sensitivity import (batched_area_sensitivities, batched_asls_chain, fd_refit_check,
+                                          verdict)
 
     thetas = np.array([f.theta for f in fits])
     free = np.array([~f.refused_columns() for f in fits])
@@ -566,17 +566,9 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             B[xi, s[k + 1]] += t
             d_A[i] = d_y[i] @ (eye - B)
     elif P["baseline"] == "asls":
-        lam, pp, it = hyper["lam"], hyper["p"], hyper["n_iter"]
-        fn = lambda a, l, q: a - asls(a, l, q, it)
-        d_lam = np.empty((F, p)); d_p = np.empty((F, p))
-        for i in range(F):
-            a = jnp.asarray(A[i])
-            _, vjp = jax.vjp(lambda v: fn(v, lam, pp), a)
-            d_A[i] = np.asarray(jax.vmap(lambda row: vjp(row)[0])(jnp.asarray(d_y[i])))
-            _, dl = jax.jvp(lambda l: fn(a, l, pp), (jnp.asarray(lam),), (jnp.asarray(1.0),))
-            _, dq = jax.jvp(lambda q: fn(a, lam, q), (jnp.asarray(pp),), (jnp.asarray(1.0),))
-            d_lam[i] = d_y[i] @ np.asarray(dl)
-            d_p[i] = d_y[i] @ np.asarray(dq)
+        # One jit+vmap over frames, chunked; was a Python loop at 0.33 s/frame
+        # (12 of the campaign notebook's 16 minutes). Same numbers to 1e-10.
+        d_A, d_lam, d_p = batched_asls_chain(A, d_y, lam=hyper["lam"], p=hyper["p"], n_iter=hyper["n_iter"])
         extra = {"d_area_d_baseline_lambda": d_lam, "d_area_d_baseline_p": d_p}
     else:
         d_A[:] = d_y
