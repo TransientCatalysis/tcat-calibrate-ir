@@ -938,17 +938,25 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     # feeds the reference-spectrum term of the marginal sigma.
     audit_what = "eta" if shape.kind != "free-eta" else "reference_scale"
     predicted = {}
+    # The refit STARTS FROM THE AUDITED OPTIMUM. A finite difference is a local
+    # statement; a refit from the cold start can land in another basin on one side of
+    # the perturbation and not the other, and the "derivative" across two basins is a
+    # discontinuity (measured on a split fit: every band's gap 0.14-1.5 on one frame,
+    # from the cold start alone). Restarting at the optimum is also what makes the
+    # audit test the tangent rather than the optimiser's path.
     for i in audit_frames:
         if audit_what == "eta":
             def refit(ph, i=i):
                 return fit_frames_trf(wn, Y[i][None], anchors, eta=float(ph["eta"]), centre_bounds=centre_bounds,
-                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)[0].areas
+                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape,
+                                      start=fits[i].u, workers=0)[0].areas
             fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"eta": np.asarray(eta)}, ["eta"], rel_step=2e-3)["eta"]
             predicted[f"frame_{int(i)}"] = d_eta[i]
         else:
             def refit(ph, i=i):
                 return fit_frames_trf(wn, (Y[i] * float(ph["scale"]))[None], anchors, eta=eta, centre_bounds=centre_bounds,
-                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)[0].areas
+                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape,
+                                      start=fits[i].u, workers=0)[0].areas
             fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"scale": np.asarray(1.0)}, ["scale"], rel_step=2e-3)["scale"]
             predicted[f"frame_{int(i)}"] = d_y[i] @ Y[i]
     source, audit = verdict(predicted, fd, tol=0.05, inert={f"frame_{int(i)}": fits[i].inert_bands() for i in audit_frames})
