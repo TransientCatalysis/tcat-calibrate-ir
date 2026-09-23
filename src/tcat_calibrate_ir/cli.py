@@ -63,6 +63,10 @@ BAND_DEFAULTS: dict[str, object] = {
     "sensitivity": "ift",
     "weighting": "noise",
     "gas_temperature": "resolved",
+    # 0 = the per-frame fit; > 0 couples the frames with a second-difference penalty of
+    # that weight on the parameter trajectories (tcat_spectra.coupled). Canonicalised
+    # away at 0 so every id minted before it existed keeps its meaning.
+    "smoothness": 0,
 }
 WEIGHTINGS = ("none", "noise")
 #: `resolved`: one temperature for the dataset from the most isolated gas species,
@@ -73,6 +77,7 @@ OPTIONAL_WINDOWS_ABS = ("noise_frames",)
 ASLS_DEFAULTS = {"baseline_lambda": 1e5, "baseline_p": 0.01, "baseline_iterations": 10}
 SPLINE_DEFAULTS = {"baseline_bases": 6}
 INTEGERS = {"stride", "baseline_iterations", "baseline_bases"}
+CANONICALISED_AWAY_AT = {"smoothness": 0.0}
 OPTIONAL_WINDOWS = ("frames", "window_cm1")
 
 CORRECTION_ABSORBANCE = "beer_lambert_absorbance"
@@ -148,6 +153,9 @@ def _hashed(args, params: dict) -> dict:
             out[name] = value if isinstance(default, str) else _num(name, value)
         if out["gas_temperature"] not in GAS_TEMPERATURES:
             out["gas_temperature"] = _num("gas_temperature", out["gas_temperature"])   # a held kelvin value
+        for name, inert in CANONICALISED_AWAY_AT.items():
+            if out.get(name) == inert:
+                del out[name]
         for name, default in ASLS_DEFAULTS.items():
             if out["baseline"] == "asls":
                 out[name] = _num(name, out.get(name, default))
@@ -185,6 +193,10 @@ def _validate(P: dict) -> None:
         if P["solver"] == "slsqp-reference" and P["weighting"] != "none":
             raise ToolError("slsqp-reference is the walkthrough verbatim and fits unweighted; pass "
                             "weighting=none with it, or use solver=trf-jax")
+        if "smoothness" in P and not (isinstance(P["smoothness"], (int, float)) and P["smoothness"] > 0):
+            raise ToolError(f"smoothness={P['smoothness']!r}; a positive penalty weight, or 0 / absent for the per-frame fit")
+        if "smoothness" in P and P["weighting"] != "noise":
+            raise ToolError("smoothness couples frames in whitened units and needs weighting=noise")
         gt = P["gas_temperature"]
         if gt not in GAS_TEMPERATURES and not (isinstance(gt, (int, float)) and 100.0 <= gt <= 2000.0):
             raise ToolError(f"gas_temperature={gt!r}; known: {GAS_TEMPERATURES} or a value in kelvin (100-2000)")
@@ -423,6 +435,48 @@ def _spec_gas(spec: dict):
     return GasTemplates(species, T_bounds=(float(T_b[0]), float(T_b[1])), width_bounds=(float(w_b[0]), float(w_b[1])))
 
 
+def _assignment(cols, tags, anchors, gas, fits, weighted: bool) -> dict:
+    """Band -> species evidence in the report: class posteriors from the fitted centres
+    against the literature windows, and dynamic groups from the area traces."""
+    from tcat_spectra.assign import POSITION_SIGMA_CM1, dynamic_groups, position_posterior
+
+    per_band = []
+    for j, tag in enumerate(tags):
+        centres = cols[f"centre_{tag}"]
+        c_med = float(np.median(centres))
+        post = position_posterior(c_med)
+        per_band.append({"band": tag, "anchor_cm1": float(anchors[j]), "median_centre_cm1": c_med,
+                         "centre_iqr_cm1": float(np.subtract(*np.percentile(centres, [75, 25]))),
+                         "position_posterior": [{"class": c["name"], "probability": round(c["probability"], 4),
+                                                 "window_cm1": [c["lo"], c["hi"]], "source": c["source"]}
+                                                for c in post[:4]]})
+    labels = list(tags) + ([f"gas_{s}" for s in gas.species] if gas else [])
+    areas = np.column_stack([cols[f"area_{t}"] for t in tags] + ([cols[f"area_gas_{s}"] for s in gas.species] if gas else []))
+    if weighted:
+        # Birge-inflated conditional sigmas: model misfit must not read as evidence.
+        birge = np.sqrt(np.maximum(cols["chi2_per_n"], 1.0))
+        sig_bands = np.column_stack([cols[f"area_sigma_{t}"] for t in tags]) * birge[:, None]
+        # Gas areas carry no sigma column yet: 5 % of the area plus a floor, stated here.
+        sig_gas = (0.05 * np.abs(np.column_stack([cols[f"area_gas_{s}"] for s in gas.species])) + 1e-3) if gas else np.zeros((len(fits), 0))
+        sigmas = np.column_stack([sig_bands, sig_gas]) if gas else sig_bands
+        groups = dynamic_groups(areas, sigmas, labels)
+        dyn = {"groups": groups["groups"], "linkage": groups["linkage"], "threshold": groups["threshold"],
+               "pairs": {k: {"probability_shared": (None if not np.isfinite(v["probability_shared"]) else round(v["probability_shared"], 4)),
+                             "correlation": (None if not np.isfinite(v.get("correlation", float("nan"))) else round(v["correlation"], 4)),
+                             "scale": (None if not np.isfinite(v["scale"]) else v["scale"])}
+                         for k, v in groups["pairs"].items()},
+               "sigma_used": "area_sigma x sqrt(max(chi2_per_n, 1)) for bands; 5 % + 1e-3 for gas areas"}
+    else:
+        dyn = {"notes": "no noise model (weighting=none): correlations only",
+               "correlation": np.corrcoef(areas.T).round(4).tolist(), "labels": labels}
+    return {"position_sigma_cm1": POSITION_SIGMA_CM1, "per_band": per_band, "dynamics": dyn,
+            "notes": "Two independent kinds of evidence, neither final: the class posterior is the literature "
+                     "window convolved with a position uncertainty (coverage shifts, support, DFT scale), and "
+                     "the dynamic groups are the traces that share one time course up to a scale under the "
+                     "fit's own sigmas (BIC weight, complete linkage). A step experiment cannot separate "
+                     "surface species by dynamics; PRBS-IR can (METHOD-REVIEW.md)."}
+
+
 def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
     """Resolve the `gas_temperature` parameter into the templates' T handling and a report block.
 
@@ -577,6 +631,26 @@ def _band_areas(ctx: RunContext, routed) -> None:
     converged = np.array([f.converged for f in fits])
     ctx.log(f"converged {int(converged.sum())}/{len(fits)}; worst projected gradient "
             f"{max(f.grad_norm for f in fits):.2e}")
+    coupling = None
+    if P.get("smoothness"):
+        from tcat_spectra.coupled import fit_frames_coupled
+
+        cf = fit_frames_coupled(wn, Y, anchors, fits, smoothness=float(P["smoothness"]), eta=eta,
+                                centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas,
+                                sigma=sigma, rho=rho, ftol=1e-6, xtol=1e-6, gtol=1e-6)
+        fits = cf.fits
+        thetas = np.array([f.theta for f in fits])
+        coupling = {"smoothness": cf.smoothness, "chi2_data_per_frame_start": cf.chi2_data_start / len(fits),
+                    "chi2_data_per_frame": cf.chi2_data / len(fits), "penalty": cf.penalty, "nfev": cf.nfev,
+                    "converged": cf.converged,
+                    "area_roughness_start": [float(x) for x in cf.roughness_start],
+                    "area_roughness": [float(x) for x in cf.roughness],
+                    "notes": "Second-difference penalty on every parameter trajectory in the fitter's scales; "
+                             "area_sigma_* stay the UNCOUPLED conditional sigmas (conservative: coupling can only "
+                             "shrink them, and its own covariance is not yet computed). Roughness = rms second "
+                             "difference of the area trace."}
+        ctx.log(f"coupled fit (smoothness {cf.smoothness:g}): chi2/frame {coupling['chi2_data_per_frame_start']:.1f} -> "
+                f"{coupling['chi2_data_per_frame']:.1f}, nfev {cf.nfev}, converged {cf.converged}")
     resolution = np.array([resolution_scores(wn, f.theta, eta) for f in fits])
 
     # --- the table: one row per frame, one column per band per quantity ------
@@ -679,6 +753,8 @@ def _band_areas(ctx: RunContext, routed) -> None:
             if sigma is not None else {})},
         "gas_species": (list(gas.species) if gas else []),
         **({"gas_temperature": gas_temperature_report} if gas_temperature_report else {}),
+        **({"coupling": coupling} if coupling else {}),
+        "assignment": _assignment(cols, tags, anchors, gas, fits, sigma is not None),
         "solver": {"name": P["solver"], "warm_start": P["warm_start"], "converged": int(converged.sum()),
                    "worst_projected_gradient": float(max(f.grad_norm for f in fits)),
                    "median_nfev": float(np.median([f.n_steps for f in fits]))},

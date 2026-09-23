@@ -79,7 +79,8 @@ def test_our_hashed_parameters_match_the_declaration():
     identical computation."""
     from tcat_tool.declare import hashed_parameters
 
-    from tcat_calibrate_ir.cli import ASLS_DEFAULTS, BAND_DEFAULTS, CALIBRATE as TOOL, SPLINE_DEFAULTS
+    from tcat_calibrate_ir.cli import (ASLS_DEFAULTS, BAND_DEFAULTS, CALIBRATE as TOOL, CANONICALISED_AWAY_AT,
+                                       SPLINE_DEFAULTS)
 
     declared = set(hashed_parameters(DECLARED_AS))
     parser = TOOL.build_parser()
@@ -88,8 +89,13 @@ def test_our_hashed_parameters_match_the_declaration():
     band = set(TOOL.hashed_parameters(band_args, {"sensor_model": "ir-band-area"}))
     always = {"sensor_model", "interpolation", "floor_policy"}
     assert always <= band
-    assert set(BAND_DEFAULTS) <= band
+    # A parameter whose default is its inert value (smoothness 0) is canonicalised away
+    # at the default, so ids minted before it existed keep their meaning.
+    assert set(BAND_DEFAULTS) - set(CANONICALISED_AWAY_AT) <= band
+    assert not set(CANONICALISED_AWAY_AT) & band
     assert set(BAND_DEFAULTS) <= declared
+    coupled = set(TOOL.hashed_parameters(band_args, {"sensor_model": "ir-band-area", "smoothness": "1000"}))
+    assert "smoothness" in coupled
     assert set(ASLS_DEFAULTS) | set(SPLINE_DEFAULTS) <= declared
     # Under the default baseline the AsLS and spline hyperparameters are canonicalised away.
     assert not (set(ASLS_DEFAULTS) | set(SPLINE_DEFAULTS)) & band
