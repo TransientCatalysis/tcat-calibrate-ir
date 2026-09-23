@@ -63,6 +63,11 @@ BAND_DEFAULTS: dict[str, object] = {
     "sensitivity": "ift",
     "weighting": "noise",
     "gas_temperature": "resolved",
+    # `spec`: the family the model-spec's lineshape block names (pseudo_voigt unless it
+    # says otherwise); or one of tcat_spectra.lineshape.SHAPES to override it. The
+    # family changes every area, so it is hashed; `spec` is hashed as the word, since
+    # the spec's own content is already in the input id.
+    "lineshape": "spec",
     # 0 = the per-frame fit; > 0 couples the frames with a second-difference penalty of
     # that weight on the parameter trajectories (tcat_spectra.coupled). Canonicalised
     # away at 0 so every id minted before it existed keeps its meaning.
@@ -73,6 +78,7 @@ WEIGHTINGS = ("none", "noise")
 #: then held for every species in every frame; `fit`: one temperature per frame,
 #: shared by the species; a number: held at that value in kelvin.
 GAS_TEMPERATURES = ("resolved", "fit")
+LINESHAPES = ("spec", "pseudo-voigt", "free-eta", "split")
 OPTIONAL_WINDOWS_ABS = ("noise_frames",)
 ASLS_DEFAULTS = {"baseline_lambda": 1e5, "baseline_p": 0.01, "baseline_iterations": 10}
 SPLINE_DEFAULTS = {"baseline_bases": 6}
@@ -187,7 +193,7 @@ def _validate(P: dict) -> None:
             raise ToolError("noise_frames belongs to the ir-absorbance stage, where the noise model is estimated")
         for name, allowed in (("baseline", BASELINES), ("solver", SOLVERS),
                               ("warm_start", WARM_STARTS), ("sensitivity", SENSITIVITIES),
-                              ("weighting", WEIGHTINGS)):
+                              ("weighting", WEIGHTINGS), ("lineshape", LINESHAPES)):
             if P[name] not in allowed:
                 raise ToolError(f"{name}={P[name]!r}; known: {allowed}")
         if P["solver"] == "slsqp-reference" and P["weighting"] != "none":
@@ -202,7 +208,7 @@ def _validate(P: dict) -> None:
             raise ToolError(f"gas_temperature={gt!r}; known: {GAS_TEMPERATURES} or a value in kelvin (100-2000)")
         for name in BAND_DEFAULTS.keys() | ASLS_DEFAULTS.keys() | SPLINE_DEFAULTS.keys():
             if name in P and name not in ("baseline", "solver", "warm_start", "sensitivity", "weighting",
-                                          "gas_temperature") \
+                                          "gas_temperature", "lineshape") \
                     and not isinstance(P[name], (int, float)):
                 raise ToolError(f"--param {name}={P[name]!r} is not a number")
         if P["stride"] < 1:
@@ -490,9 +496,12 @@ def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
     from tcat_spectra.gas import fit_temperature, isolation
 
     if mode == "fit":
-        return gas, {"mode": "fit", "notes": "one rotational temperature per frame, shared by the gas species"}
+        return gas, {"mode": "fit", "notes": "one rotational temperature and one instrument line width per frame, "
+                                             "shared by the gas species"}
     if isinstance(mode, (int, float)):
-        return replace(gas, T_fixed=float(mode)), {"mode": "held", "T_K": float(mode)}
+        return replace(gas, T_fixed=float(mode)), {"mode": "held", "T_K": float(mode),
+                                                   "notes": "temperature held at the given value; the shared instrument "
+                                                            "line width is fitted per frame"}
     ext = spec.get("extensions") or {}
     named = (ext.get("gas_temperature") or {}).get("from") if isinstance(ext.get("gas_temperature"), dict) else None
     species = named if named in gas.species else max(gas.species, key=lambda s: isolation(s, anchors))
@@ -510,9 +519,11 @@ def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
         ctx.log(f"WARNING: the run's gas temperature is not resolved by {species} (sigma {sigma_T:.0f} K); "
                 f"every gas area is conditional on it -- pass gas_temperature=<K> from the cell thermocouple")
     rep = {"mode": "resolved", "from": species, "T_K": T, "sigma_T_K": sigma_T, "width_cm1": width,
-           "frames": int(len(idx)), "chi2_per_n": chi2 / n_obs, "at_bound": at_bound,
-           "isolation_cm1": {s: isolation(s, anchors) for s in gas.species}}
-    return replace(gas, T_fixed=T), rep
+           "held": ["temperature", "width"], "frames": int(len(idx)), "chi2_per_n": chi2 / n_obs, "at_bound": at_bound,
+           "isolation_cm1": {s: isolation(s, anchors) for s in gas.species},
+           "notes": "The gas has one temperature for the run and the spectrometer one line width; both are "
+                    "estimated from the most isolated species and held for every species in every frame."}
+    return replace(gas, T_fixed=T, width_fixed=width), rep
 
 
 def _spec_bands(spec: dict):
@@ -538,9 +549,11 @@ def _spec_bands(spec: dict):
     fwhm_bounds = np.array([x["bounds"] for x in w], dtype=float)[order]
     eta = float((ext.get("lineshape") or {}).get("eta", 0.5))
     profile = (ext.get("lineshape") or {}).get("profile", "pseudo_voigt")
-    if profile != "pseudo_voigt":
-        raise ToolError(f"line shape {profile!r} is not implemented; pseudo_voigt only")
-    return anchors, centre_bounds, fwhm_bounds, eta
+    spec_shape = {"pseudo_voigt": "pseudo-voigt", "pseudo-voigt": "pseudo-voigt", "free_eta": "free-eta",
+                  "free-eta": "free-eta", "split": "split", "split_pseudo_voigt": "split"}.get(profile)
+    if spec_shape is None:
+        raise ToolError(f"line shape {profile!r} is not implemented; known: pseudo_voigt, free_eta, split")
+    return anchors, centre_bounds, fwhm_bounds, eta, spec_shape
 
 
 def _write_table(path: Path, columns: dict[str, np.ndarray]) -> None:
@@ -587,7 +600,10 @@ def _band_areas(ctx: RunContext, routed) -> None:
     frames = frames[:: P["stride"]]
     wn = arrays.wavenumber[wn_mask]
     A = arrays.values[np.ix_(frames, np.flatnonzero(wn_mask))]
-    anchors, centre_bounds, fwhm_bounds, eta = _spec_bands(spec)
+    anchors, centre_bounds, fwhm_bounds, eta, spec_shape = _spec_bands(spec)
+    from tcat_spectra.lineshape import Shape
+    shape = Shape(spec_shape if P["lineshape"] == "spec" else P["lineshape"])
+    ne = shape.n_extra(len(anchors))
     gas = _spec_gas(spec)
     p = len(anchors)
     if anchors.min() < wn.min() or anchors.max() > wn.max():
@@ -603,6 +619,9 @@ def _band_areas(ctx: RunContext, routed) -> None:
     if gas is not None and P["solver"] == "slsqp-reference":
         raise ToolError("slsqp-reference is the walkthrough verbatim and knows no gas-phase templates; "
                         "use solver=trf-jax with this spec")
+    if shape.kind != "pseudo-voigt" and P["solver"] == "slsqp-reference":
+        raise ToolError("slsqp-reference is the walkthrough verbatim and fits one fixed eta; use solver=trf-jax "
+                        f"for lineshape={shape.kind}")
     gas_temperature_report = None
     if gas is not None:
         # The run's temperature comes from EVERY frame of the container, not the analysed
@@ -626,7 +645,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
                                 fwhm_bounds=fwhm_bounds) for i in range(len(frames))]
     else:
         fits = fit_frames_trf(wn, Y, anchors, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
-                              basis=basis, gas=gas, sigma=sigma, rho=rho, warm_start=P["warm_start"])
+                              basis=basis, gas=gas, sigma=sigma, rho=rho, warm_start=P["warm_start"], shape=shape)
     thetas = np.array([f.theta for f in fits])
     converged = np.array([f.converged for f in fits])
     ctx.log(f"converged {int(converged.sum())}/{len(fits)}; worst projected gradient "
@@ -637,7 +656,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
 
         cf = fit_frames_coupled(wn, Y, anchors, fits, smoothness=float(P["smoothness"]), eta=eta,
                                 centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas,
-                                sigma=sigma, rho=rho, ftol=1e-6, xtol=1e-6, gtol=1e-6)
+                                sigma=sigma, rho=rho, ftol=1e-6, xtol=1e-6, gtol=1e-6, shape=shape)
         fits = cf.fits
         thetas = np.array([f.theta for f in fits])
         coupling = {"smoothness": cf.smoothness, "chi2_data_per_frame_start": cf.chi2_data_start / len(fits),
@@ -651,7 +670,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
                              "difference of the area trace."}
         ctx.log(f"coupled fit (smoothness {cf.smoothness:g}): chi2/frame {coupling['chi2_data_per_frame_start']:.1f} -> "
                 f"{coupling['chi2_data_per_frame']:.1f}, nfev {cf.nfev}, converged {cf.converged}")
-    resolution = np.array([resolution_scores(wn, f.theta, eta) for f in fits])
+    resolution = np.array([resolution_scores(wn, f.theta, eta, shape=shape, extra=f.shape_params) for f in fits])
 
     # --- the table: one row per frame, one column per band per quantity ------
     tags = [f"{a:.0f}" for a in anchors]
@@ -677,6 +696,16 @@ def _band_areas(ctx: RunContext, routed) -> None:
                                        "height": "Fitted peak height (absorbance).",
                                        "fwhm": "Fitted full width at half maximum.",
                                        "centre": "Fitted centre; compare with the anchor to see drift against its box."}[q]}
+    if ne:
+        lab = shape.extra_label
+        for j in range(p):
+            key = f"{lab}_{tags[j]}"
+            cols[key] = np.array([f.shape_params[j] for f in fits])
+            channels[key] = {"units": "1", "quantity": {"eta": "band_eta", "asym": "band_asymmetry"}[lab],
+                             "wavenumber_cm-1": float(anchors[j]), "uncertainty": conditional,
+                             "notes": {"eta": "Fitted pseudo-Voigt mixing (1 = Gaussian, 0 = Lorentzian), per band.",
+                                       "asym": "Fitted log width ratio: FWHM is w exp(-a) below the centre and w exp(+a) above; "
+                                               "0 is symmetric."}[lab]}
     if sigma is not None:
         for j in range(p):
             key = f"area_sigma_{tags[j]}"
@@ -693,15 +722,20 @@ def _band_areas(ctx: RunContext, routed) -> None:
                                            "the model explains the frame to the noise, larger where it does not."}
     if gas is not None:
         for gi, s in enumerate(gas.species):
-            for q, unit, qty, values, note in (
-                    ("area", "cm-1", "gas_area", np.array([f.gas_areas[gi] for f in fits]),
-                     "amplitude x integral of the envelope at the fitted temperature and width"),
-                    ("width", "cm-1", "gas_line_width", np.array([gas.widths(f.gas)[gi] for f in fits]),
-                     "Gaussian FWHM of the fitted lines")):
-                key = f"{q}_gas_{s}"
-                cols[key] = values
-                channels[key] = {"units": unit, "quantity": qty, "species": s.upper(), "uncertainty": conditional,
-                                 "notes": f"Gas-phase {s.upper()} fitted as one rovibrational envelope: {note}."}
+            key = f"area_gas_{s}"
+            cols[key] = np.array([f.gas_areas[gi] for f in fits])
+            channels[key] = {"units": "cm-1", "quantity": "gas_area", "species": s.upper(), "uncertainty": conditional,
+                             "notes": f"Gas-phase {s.upper()} fitted as one rovibrational envelope: amplitude x integral "
+                                      "of the envelope at the run's temperature and line width."}
+            if gas.n_W == gas.n:
+                key = f"width_gas_{s}"
+                cols[key] = np.array([gas.widths(f.gas)[gi] for f in fits])
+                channels[key] = {"units": "cm-1", "quantity": "gas_line_width", "species": s.upper(), "uncertainty": conditional,
+                                 "notes": f"Gaussian FWHM of the fitted {s.upper()} lines, per frame."}
+        if gas.n_W == 1:
+            cols["width_gas"] = np.array([f.gas[gas.n + gas.n_T] for f in fits])
+            channels["width_gas"] = {"units": "cm-1", "quantity": "gas_line_width", "uncertainty": conditional,
+                                     "notes": "One instrument line width shared by every gas envelope, fitted per frame."}
             if gas.n_T == gas.n:
                 key = f"temperature_gas_{s}"
                 cols[key] = np.array([gas.temperatures(f.gas)[gi] for f in fits])
@@ -752,6 +786,12 @@ def _band_areas(ctx: RunContext, routed) -> None:
                      "frame's sqrt(chi2_per_n) (Birge ratio) for a sigma that also carries the model misfit."}
             if sigma is not None else {})},
         "gas_species": (list(gas.species) if gas else []),
+        "lineshape": {"family": shape.kind, "source": ("spec" if P["lineshape"] == "spec" else "parameter"),
+                      "eta": (eta if shape.kind != "free-eta" else None),
+                      "notes": {"pseudo-voigt": "one fixed eta for every band (the source walkthrough's model)",
+                                "free-eta": "eta fitted per band; d(area)/d(eta) is then zero by construction and the "
+                                            "mixing's uncertainty sits in the conditional covariance",
+                                "split": "asymmetric: one log width ratio per band, eta fixed"}[shape.kind]},
         **({"gas_temperature": gas_temperature_report} if gas_temperature_report else {}),
         **({"coupling": coupling} if coupling else {}),
         "assignment": _assignment(cols, tags, anchors, gas, fits, sigma is not None),
@@ -779,7 +819,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
         sigma_ref = np.asarray(arrays.extra["sigma_reference"])[wn_mask] if "sigma_reference" in arrays.extra else None
         report["sensitivity"], more = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P,
                                                    hyper, gas=gas, sigma=sigma, rho=rho, basis=basis,
-                                                   sigma_reference=sigma_ref)
+                                                   sigma_reference=sigma_ref, shape=shape)
         for j in range(p):
             if f"area_sigma_marginal_{tags[j]}" in more:
                 key = f"area_sigma_marginal_{tags[j]}"
@@ -826,7 +866,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
 
 
 def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper, *, gas=None,
-                 sigma=None, rho=0.0, basis=None, sigma_reference=None) -> tuple[dict, dict]:
+                 sigma=None, rho=0.0, basis=None, sigma_reference=None, shape=None) -> tuple[dict, dict]:
     """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames;
     the marginal area sigma from those sensitivities under MARGINAL_PRIORS; and a
     profile-likelihood audit of the linearised interval on the audit frames.
@@ -842,8 +882,10 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     free = np.array([~f.refused_columns_full() for f in fits])
     F, n = Y.shape
     p = len(anchors)
+    from tcat_spectra.lineshape import DEFAULT_SHAPE
+    shape = shape or DEFAULT_SHAPE
     d_eta, d_y, cond = batched_area_sensitivities(wn, Y, thetas, free, eta=eta, gas=gas, sigma=sigma, rho=rho,
-                                                  basis=basis)
+                                                  basis=basis, shape=shape)
     ctx.log(f"IFT tangents for {F} frames; masked-Hessian condition max {cond.max():.1e}")
 
     # Chain rule through the baseline: y = A - b(A).  d area / d A = d_y @ (I - db/dA).
@@ -882,12 +924,27 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     # FD audit on a few frames: refit at eta +/- h and compare with the IFT column.
     audit_frames = sorted({0, F // 2, F - 1})[:N_AUDIT]
     fd = {}
+    # What is audited depends on what is an assumption. With eta fixed, the eta
+    # tangent is the natural check. With eta fitted that tangent is zero by
+    # construction, so the audit turns to the data-side block instead: scale the
+    # frame by (1 + h) and compare the refit with d_y . y, the same tangent that
+    # feeds the reference-spectrum term of the marginal sigma.
+    audit_what = "eta" if shape.kind != "free-eta" else "reference_scale"
+    predicted = {}
     for i in audit_frames:
-        def refit(ph, i=i):
-            return fit_frames_trf(wn, Y[i][None], anchors, eta=float(ph["eta"]), centre_bounds=centre_bounds,
-                                  fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis)[0].areas
-        fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"eta": np.asarray(eta)}, ["eta"], rel_step=2e-3)["eta"]
-    source, audit = verdict({k: d_eta[int(k.split("_")[1])] for k in fd}, fd, tol=0.05)
+        if audit_what == "eta":
+            def refit(ph, i=i):
+                return fit_frames_trf(wn, Y[i][None], anchors, eta=float(ph["eta"]), centre_bounds=centre_bounds,
+                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)[0].areas
+            fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"eta": np.asarray(eta)}, ["eta"], rel_step=2e-3)["eta"]
+            predicted[f"frame_{int(i)}"] = d_eta[i]
+        else:
+            def refit(ph, i=i):
+                return fit_frames_trf(wn, (Y[i] * float(ph["scale"]))[None], anchors, eta=eta, centre_bounds=centre_bounds,
+                                      fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)[0].areas
+            fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"scale": np.asarray(1.0)}, ["scale"], rel_step=2e-3)["scale"]
+            predicted[f"frame_{int(i)}"] = d_y[i] @ Y[i]
+    source, audit = verdict(predicted, fd, tol=0.05)
     ctx.log(f"FD audit on frames {audit_frames}: {source} "
             f"(worst relative gap {max(a['rel_gap'] for a in audit.values()):.2e})")
 
@@ -930,7 +987,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             row = {}
             for j in range(p):
                 pr = profile_area(wn, Y[i], anchors, j, f, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
-                                  gas=gas, sigma=sigma, rho=rho, basis=basis)
+                                  gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)
                 lin = 1.96 * float(f.area_sigma[j])
                 row[f"{anchors[j]:.0f}"] = {
                     "area": float(f.areas[j]), "linear_half_width": lin,
@@ -969,6 +1026,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
         "method": "ift",
         "jacobian_source": source,
         "audit": {k: {"frame": int(k.split("_")[1]), "rel_gap": v["rel_gap"]} for k, v in audit.items()},
+        "audited_tangent": audit_what,
         **({"marginal": marginal} if marginal else {}),
         **({"interval_audit": {"frames": profiles, "threshold": "whitened chi2 + 3.84 (95 %), band height held, "
                                "everything else refit", "notes": "A profile has three states per side: crossed, "
