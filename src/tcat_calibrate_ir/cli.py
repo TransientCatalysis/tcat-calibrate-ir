@@ -922,7 +922,14 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     ln10 = math.log(10.0)
 
     # FD audit on a few frames: refit at eta +/- h and compare with the IFT column.
-    audit_frames = sorted({0, F // 2, F - 1})[:N_AUDIT]
+    # Audit where there is something to audit: the frames at the 15th, 50th and 85th
+    # percentiles of total fitted signal. The first/middle/last choice put an empty
+    # pre-dose frame in the audit, where every band sits on its zero bound and a
+    # relative gap between two near-zero tangents read 0.94 -- a statement about
+    # nothing. An empty frame is still checked, by the interval audit's at_bound states.
+    signal = np.array([float(np.sum(f.areas)) for f in fits])
+    order = np.argsort(signal)
+    audit_frames = sorted({int(order[int(q * (F - 1))]) for q in (0.15, 0.5, 0.85)})[:N_AUDIT]
     fd = {}
     # What is audited depends on what is an assumption. With eta fixed, the eta
     # tangent is the natural check. With eta fitted that tangent is zero by
