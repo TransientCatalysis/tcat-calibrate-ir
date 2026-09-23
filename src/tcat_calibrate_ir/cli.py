@@ -49,6 +49,13 @@ SENSITIVITIES = ("none", "ift")
 #: The band-stage parameters and their defaults. Hashed under ir-band-area;
 #: canonicalised AWAY under ir-absorbance, where an explicit value is refused.
 BAND_DEFAULTS: dict[str, object] = {
+    # rubberband stays the default on evidence, not habit: joint-spline was tried as the
+    # default on 2026-09-23 (the principled choice once a likelihood exists, since its
+    # coefficients enter the covariance) and on the 2054 export the six-basis spline and
+    # the ~100 cm-1-wide 1849 band are degenerate -- masked-Hessian condition 1.4e14,
+    # projected gradients to 69 against 0.09, an FD audit at 0.61, and every profile
+    # finding a lower chi-square than the fit (reference moved). A baseline that is not
+    # identifiable jointly with the bands is not a better default; it stays available.
     "baseline": "rubberband",
     "solver": "trf-jax",
     "warm_start": "none",
@@ -71,8 +78,18 @@ OPTIONAL_WINDOWS = ("frames", "window_cm1")
 CORRECTION_ABSORBANCE = "beer_lambert_absorbance"
 CORRECTION_BANDS = "pseudo_voigt_band_fit"
 
-#: How many frames get a finite-difference refit to audit the IFT tangent.
+#: How many frames get a finite-difference refit to audit the IFT tangent, and a
+#: profile-likelihood walk per band to audit the linearised interval.
 N_AUDIT = 3
+
+#: Priors on the fixed upstream assumptions, for the MARGINAL area sigma
+#: (V_cond <= V_marg; the propagation form, since none of these is estimated from
+#: the frame). eta: the pseudo-Voigt mixing, 0.5 +/- 0.1 covers Gaussian-leaning to
+#: Lorentzian-leaning bands. The reference spectrum's log10 error takes the
+#: container's sigma_reference per wavenumber with the noise model's AR(1)
+#: correlation. asls: one decade on lambda, half a decade on p. Constants of the
+#: source (hashed through the digest), reported beside the numbers they produce.
+MARGINAL_PRIORS = {"eta_sigma": 0.1, "log10_baseline_lambda_sigma": 1.0, "log10_baseline_p_sigma": 0.5}
 
 
 # ------------------------------------------------------------------ flags
@@ -640,7 +657,6 @@ def _band_areas(ctx: RunContext, routed) -> None:
                       ("n_inert", "Bands the fit switched off (height at zero) in this frame.")):
         channels[key] = {"units": "1", "quantity": key, "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
                          "notes": note}
-    _write_table(ctx.workdir / "band_areas.csv", cols)
 
     # --- the report --------------------------------------------------------
     report = {
@@ -675,9 +691,21 @@ def _band_areas(ctx: RunContext, routed) -> None:
         "area_constant": float(area_constant(eta)),
     }
     if P["sensitivity"] == "ift":
-        report["sensitivity"] = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper,
-                                             gas=gas, sigma=sigma, rho=rho, basis=basis)
+        sigma_ref = np.asarray(arrays.extra["sigma_reference"])[wn_mask] if "sigma_reference" in arrays.extra else None
+        report["sensitivity"], more = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P,
+                                                   hyper, gas=gas, sigma=sigma, rho=rho, basis=basis,
+                                                   sigma_reference=sigma_ref)
+        for j in range(p):
+            if f"area_sigma_marginal_{tags[j]}" in more:
+                key = f"area_sigma_marginal_{tags[j]}"
+                cols[key] = more[key]
+                channels[key] = {"units": "cm-1", "quantity": "band_area_sigma_marginal", "wavenumber_cm-1": float(anchors[j]),
+                                 "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
+                                 "notes": "sqrt(area_sigma^2 + S Sigma_phi S^T): the conditional sigma widened by the IFT "
+                                          "sensitivities to eta, the reference spectrum and the baseline hyperparameters "
+                                          "under the report's marginal_priors. V_cond <= V_marg by construction."}
     (ctx.workdir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _write_table(ctx.workdir / "band_areas.csv", cols)
 
     # --- the dataset document ------------------------------------------------
     derived = dict(document)
@@ -713,11 +741,15 @@ def _band_areas(ctx: RunContext, routed) -> None:
 
 
 def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper, *, gas=None,
-                 sigma=None, rho=0.0, basis=None) -> dict:
-    """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames."""
+                 sigma=None, rho=0.0, basis=None, sigma_reference=None) -> tuple[dict, dict]:
+    """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames;
+    the marginal area sigma from those sensitivities under MARGINAL_PRIORS; and a
+    profile-likelihood audit of the linearised interval on the audit frames.
+    Returns (report block, extra table columns)."""
     from tcat_spectra.baseline import rubberband_support
     from tcat_spectra.bandfit import fit_frames_trf
     from tcat_spectra.container import write_arrays
+    from tcat_spectra.profile import profile_area
     from tcat_spectra.sensitivity import (batched_area_sensitivities, batched_asls_chain, fd_refit_check,
                                           verdict)
 
@@ -774,6 +806,60 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     ctx.log(f"FD audit on frames {audit_frames}: {source} "
             f"(worst relative gap {max(a['rel_gap'] for a in audit.values()):.2e})")
 
+    # --- the marginal sigma: V_marg = V_cond + S Sigma_phi S^T over the fixed assumptions
+    more: dict[str, np.ndarray] = {}
+    marginal = None
+    if sigma is not None:
+        var_cond = np.array([f.area_sigma ** 2 for f in fits])                       # (F, p)
+        var_eta = (d_eta * MARGINAL_PRIORS["eta_sigma"]) ** 2
+        var_ref = np.zeros_like(var_cond)
+        if sigma_reference is not None:
+            # Sigma_ref = D R D with R the AR(1) correlation of the noise model: the
+            # reference spectrum was recorded on the same instrument.
+            idx = np.arange(n)
+            R = rho ** np.abs(idx[:, None] - idx[None, :]) if rho > 0 else np.eye(n)
+            SD = d_A * np.asarray(sigma_reference)[None, None, :]                    # (F, p, n)
+            var_ref = np.einsum("fpi,ij,fpj->fp", SD, R, SD)
+        var_base = np.zeros_like(var_cond)
+        if extra:
+            var_base = ((extra["d_area_d_baseline_lambda"] * hyper["lam"] * ln10 * MARGINAL_PRIORS["log10_baseline_lambda_sigma"]) ** 2
+                        + (extra["d_area_d_baseline_p"] * hyper["p"] * ln10 * MARGINAL_PRIORS["log10_baseline_p_sigma"]) ** 2)
+        var_marg = var_cond + var_eta + var_ref + var_base
+        for j in range(p):
+            more[f"area_sigma_marginal_{anchors[j]:.0f}"] = np.sqrt(var_marg[:, j])
+        share = lambda v: [float(x) for x in np.nan_to_num(v.sum(axis=0) / np.maximum(var_marg.sum(axis=0), 1e-300))]
+        marginal = {"priors": dict(MARGINAL_PRIORS, reference="sigma_reference per wavenumber, AR(1) rho of the noise model"),
+                    "median_inflation": [float(x) for x in np.nanmedian(np.sqrt(var_marg / np.maximum(var_cond, 1e-300)), axis=0)],
+                    "variance_share": {"conditional": share(var_cond), "eta": share(var_eta),
+                                       "reference": share(var_ref), "baseline": share(var_base)},
+                    "notes": "Propagation form: none of these assumptions is estimated from the frame, so the marginal "
+                             "variance is the conditional one plus S Sigma_phi S^T; a prior-free envelope does not exist "
+                             "for a fixed input. Inflation is the median over frames of sigma_marg / sigma_cond per band."}
+        ctx.log("marginal sigma: median inflation per band " + ", ".join(f"{x:.2f}" for x in marginal["median_inflation"]))
+
+    # --- profile audit: walk each band's area on the audit frames and compare with 1.96 sigma
+    profiles = {}
+    if sigma is not None:
+        for i in audit_frames:
+            f = fits[i]
+            row = {}
+            for j in range(p):
+                pr = profile_area(wn, Y[i], anchors, j, f, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
+                                  gas=gas, sigma=sigma, rho=rho, basis=basis)
+                lin = 1.96 * float(f.area_sigma[j])
+                row[f"{anchors[j]:.0f}"] = {
+                    "area": float(f.areas[j]), "linear_half_width": lin,
+                    "profile_lo": pr["area_lo"], "profile_hi": pr["area_hi"],
+                    "state": f"{pr['state_lo']}/{pr['state_hi']}",
+                    "profile_over_linear": (float((pr["area_hi"] - pr["area_lo"]) / (2 * lin))
+                                            if lin > 0 and np.isfinite(pr["area_lo"]) and np.isfinite(pr["area_hi"]) else None),
+                    "reference_moved": pr["reference_moved"], "n_refits": pr["n_refits"]}
+            profiles[f"frame_{int(i)}"] = row
+        ratios = [b["profile_over_linear"] for r in profiles.values() for b in r.values() if b["profile_over_linear"]]
+        ctx.log(f"profile audit on frames {audit_frames}: {len(ratios)} two-sided bands, profile/linear width "
+                + (f"median {np.median(ratios):.2f}, range {min(ratios):.2f}-{max(ratios):.2f}" if ratios else "n/a")
+                + ("; REFERENCE MOVED" if any(b["reference_moved"] for r in profiles.values() for b in r.values()) else ""))
+
     # Full resolution for every frame is 1999 x 7 x 778 doubles = 87 MB and does
     # not compress (measured 82 MB): keep it for every 20th frame, keep the frame
     # mean at full resolution, and keep the 25 cm-1 bins for every frame.
@@ -798,6 +884,13 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
         "method": "ift",
         "jacobian_source": source,
         "audit": {k: {"frame": int(k.split("_")[1]), "rel_gap": v["rel_gap"]} for k, v in audit.items()},
+        **({"marginal": marginal} if marginal else {}),
+        **({"interval_audit": {"frames": profiles, "threshold": "whitened chi2 + 3.84 (95 %), band height held, "
+                               "everything else refit", "notes": "A profile has three states per side: crossed, "
+                               "at_bound (the height reached 0 or the frame maximum), not_crossed. profile_over_linear "
+                               "near 1 says the quadratic approximation holds for that band on that frame; a state "
+                               "other than crossed/crossed says the linearised half-width is not an interval."}}
+           if profiles else {}),
         "arrays": "sensitivity.zarr.zip",
         "masked_hessian_condition_max": float(cond.max()),
         "per_band": [{
@@ -816,7 +909,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
                   "baseline. Refused columns (bounds, inert bands) contribute zero motion, which is wrong where the "
                   "bound itself depends on the data -- the FD audit is what would catch it, and jacobian_source says "
                   "whether it did."),
-    }
+    }, more
 
 
 # ------------------------------------------------------------------- tool

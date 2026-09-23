@@ -53,7 +53,7 @@ def chain(tmp_path_factory):
     # The walkthrough's own model: seven bands, no gas templates, unweighted.
     areas_plain = _run(store, "tcat-calibrate-ir", "--in", absorbance, "--in", spec_plain,
                        "--param", "sensor_model=ir-band-area", "--param", "frames=0:199", "--param", "stride=10",
-                       "--param", "weighting=none")
+                       "--param", "weighting=none", "--param", "baseline=rubberband")
     path = lambda aid: Path(subprocess.run(["tcat-store", "--store", str(store), "path", aid],
                                            capture_output=True, text=True).stdout.strip())
     return {"store": store, "canon": canon, "cal": cal, "absorbance": absorbance, "spec": spec, "areas": areas,
@@ -130,6 +130,13 @@ def test_the_default_fit_carries_a_noise_model_a_held_gas_temperature_and_condit
     assert 300.0 < gt["T_K"] < 500.0 and gt["sigma_T_K"] < 30.0
     w = report["weighting"]
     assert w["method"] == "noise" and w["median_birge_ratio"] > 0 and "Birge" in w["notes"]
+    # The marginal sigma is never below the conditional one, and the profile audit ran.
+    for tag in ("1849", "2020", "2089"):
+        assert all(float(r[f"area_sigma_marginal_{tag}"]) >= float(r[f"area_sigma_{tag}"]) - 1e-12 for r in rows)
+    m = report["sensitivity"]["marginal"]
+    assert all(x >= 1.0 for x in m["median_inflation"]) and "eta" in m["variance_share"]
+    audit = report["sensitivity"]["interval_audit"]["frames"]
+    assert len(audit) >= 1 and all("state" in b for r in audit.values() for b in r.values())
     absorbance = json.loads((chain["path"](chain["absorbance"]) / "dataset.json").read_text())
     assert "noise_sigma" in absorbance["channels"]
 
