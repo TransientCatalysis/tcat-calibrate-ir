@@ -951,7 +951,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
                                       fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)[0].areas
             fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"scale": np.asarray(1.0)}, ["scale"], rel_step=2e-3)["scale"]
             predicted[f"frame_{int(i)}"] = d_y[i] @ Y[i]
-    source, audit = verdict(predicted, fd, tol=0.05)
+    source, audit = verdict(predicted, fd, tol=0.05, inert={f"frame_{int(i)}": fits[i].inert_bands() for i in audit_frames})
     ctx.log(f"FD audit on frames {audit_frames}: {source} "
             f"(worst relative gap {max(a['rel_gap'] for a in audit.values()):.2e})")
 
@@ -998,6 +998,9 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
                 lin = 1.96 * float(f.area_sigma[j])
                 row[f"{anchors[j]:.0f}"] = {
                     "area": float(f.areas[j]), "linear_half_width": lin,
+                    # A symmetric interval that reaches below zero is not an interval on an
+                    # area; the profile stops at the bound and the two are not comparable.
+                    "linear_crosses_zero": bool(float(f.areas[j]) - lin < 0.0),
                     "profile_lo": pr["area_lo"], "profile_hi": pr["area_hi"],
                     "state": f"{pr['state_lo']}/{pr['state_hi']}",
                     "profile_over_linear": (float((pr["area_hi"] - pr["area_lo"]) / (2 * lin))
@@ -1032,7 +1035,8 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     return {
         "method": "ift",
         "jacobian_source": source,
-        "audit": {k: {"frame": int(k.split("_")[1]), "rel_gap": v["rel_gap"]} for k, v in audit.items()},
+        "audit": {k: {"frame": int(k.split("_")[1]), "rel_gap": v["rel_gap"], "per_band_gap": v.get("per_band_gap"),
+                      "inert_excluded": v.get("inert_excluded", [])} for k, v in audit.items()},
         "audited_tangent": audit_what,
         **({"marginal": marginal} if marginal else {}),
         **({"interval_audit": {"frames": profiles, "threshold": "whitened chi2 + 3.84 (95 %), band height held, "
