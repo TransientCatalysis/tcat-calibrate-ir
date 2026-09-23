@@ -766,7 +766,16 @@ def _band_areas(ctx: RunContext, routed) -> None:
                      for j in range(p)],
         "area_constant": float(area_constant(eta)),
     }
-    if P["sensitivity"] == "ift":
+    if P["sensitivity"] == "ift" and coupling is not None:
+        # The IFT differentiates a PER-FRAME optimum; a coupled optimum is stationary for
+        # the penalised joint objective, not for any frame alone, so the per-frame tangents
+        # are wrong there (measured: FD audit gaps 0.03-0.24 against 1e-3 uncoupled). The
+        # coupled system's own sensitivities are owed; until then say so rather than mint.
+        report["sensitivity"] = {"method": "none", "jacobian_source": "none",
+                                 "reason": "not computed for a coupled fit: the per-frame optimum the IFT "
+                                           "linearises does not hold under a smoothness penalty; the coupled "
+                                           "system's sensitivities are not implemented yet"}
+    elif P["sensitivity"] == "ift":
         sigma_ref = np.asarray(arrays.extra["sigma_reference"])[wn_mask] if "sigma_reference" in arrays.extra else None
         report["sensitivity"], more = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P,
                                                    hyper, gas=gas, sigma=sigma, rho=rho, basis=basis,
