@@ -47,18 +47,41 @@ def chain(tmp_path_factory):
     cal = run_chain.seed_calibration(CAL)
     absorbance = _run(store, "tcat-calibrate-ir", "--in", canon, "--in", cal, "--param", "sensor_model=ir-absorbance")
     spec = _run(store, "tcat-peaks-ir", "--in", absorbance, "--param", "frames=0:1998")
+    spec_plain = _run(store, "tcat-peaks-ir", "--in", absorbance, "--param", "frames=0:1998", "--param", "gas=none")
     areas = _run(store, "tcat-calibrate-ir", "--in", absorbance, "--in", spec, "--param", "sensor_model=ir-band-area",
                  "--param", "frames=0:199", "--param", "stride=10")
+    # The walkthrough's own model: seven bands, no gas templates, unweighted.
+    areas_plain = _run(store, "tcat-calibrate-ir", "--in", absorbance, "--in", spec_plain,
+                       "--param", "sensor_model=ir-band-area", "--param", "frames=0:199", "--param", "stride=10",
+                       "--param", "weighting=none")
     path = lambda aid: Path(subprocess.run(["tcat-store", "--store", str(store), "path", aid],
                                            capture_output=True, text=True).stdout.strip())
-    return {"store": store, "canon": canon, "cal": cal, "absorbance": absorbance, "spec": spec, "areas": areas, "path": path}
+    return {"store": store, "canon": canon, "cal": cal, "absorbance": absorbance, "spec": spec, "areas": areas,
+            "spec_plain": spec_plain, "areas_plain": areas_plain, "path": path}
 
 
-def test_the_spec_carries_the_walkthroughs_seven_anchors(chain):
+SEVEN = [1848.81486, 2019.81095, 2089.23793, 2114.95163, 2177.95019, 2332.23237, 2363.08881]
+
+
+def test_the_plain_spec_carries_the_walkthroughs_seven_anchors(chain):
+    spec = json.loads((chain["path"](chain["spec_plain"]) / "model-spec.json").read_text())
+    anchors = [b["anchor_cm1"] for b in spec["extensions"]["bands"]]
+    assert np.allclose(anchors, SEVEN, atol=1e-4)
+    assert spec["family"] == "generated" and spec["provenance"]["inputs"] == [chain["absorbance"]]
+
+
+def test_the_default_spec_absorbs_the_four_gas_wings_into_two_species(chain):
+    """gas=auto: the walkthrough's 2115/2178 and 2332/2363 anchors are the P and R
+    maxima of gas CO and CO2 -- one species each, with one shared temperature."""
     spec = json.loads((chain["path"](chain["spec"]) / "model-spec.json").read_text())
     anchors = [b["anchor_cm1"] for b in spec["extensions"]["bands"]]
-    assert np.allclose(anchors, [1848.81486, 2019.81095, 2089.23793, 2114.95163, 2177.95019, 2332.23237, 2363.08881], atol=1e-4)
-    assert spec["family"] == "generated" and spec["provenance"]["inputs"] == [chain["absorbance"]]
+    assert np.allclose(anchors, SEVEN[:3], atol=1e-4)
+    gas = {g["species"]: g["absorbed_anchors_cm1"] for g in spec["extensions"]["gas_species"]}
+    assert set(gas) == {"co", "co2"}
+    assert np.allclose(sorted(gas["co"] + gas["co2"]), SEVEN[3:], atol=1e-4)
+    names = [f["name"] for f in spec["free_parameters"]]
+    assert names.count("T_gas") == 1 and "a_gas_co" in names and "width_gas_co2" in names
+    assert spec["extensions"]["gas_temperature"] == {"mode": "resolved", "from": "co2"}
 
 
 def test_the_band_table_has_one_row_per_fitted_frame_and_validates(chain):
@@ -80,15 +103,35 @@ def test_frame_zero_matches_the_library_fitted_directly(chain):
     from tcat_spectra.bandfit import fit_frames_trf
     from tcat_spectra.container import find_spectra_file, read_spectra
 
-    d = chain["path"](chain["areas"])
+    d = chain["path"](chain["areas_plain"])
     rows = list(csv.DictReader((d / "band_areas.csv").open()))
     arrays = read_spectra(find_spectra_file(chain["path"](chain["absorbance"])))
-    spec = json.loads((chain["path"](chain["spec"]) / "model-spec.json").read_text())
+    spec = json.loads((chain["path"](chain["spec_plain"]) / "model-spec.json").read_text())
     anchors = np.array([b["anchor_cm1"] for b in spec["extensions"]["bands"]])
     y = correct_frames(arrays.values[:1], "rubberband")
     fit = fit_frames_trf(arrays.wavenumber, y, anchors)[0]
     got = np.array([float(rows[0][f"area_{a:.0f}"]) for a in anchors])
     assert np.allclose(got, fit.areas, rtol=1e-9, atol=1e-12)
+
+
+def test_the_default_fit_carries_a_noise_model_a_held_gas_temperature_and_conditional_sigmas(chain):
+    """weighting=noise and gas_temperature=resolved are the defaults; what they add
+    must be in the table and the report, and the temperature must be the resolved
+    species' value, inside its bounds, held for every frame."""
+    d = chain["path"](chain["areas"])
+    rows = list(csv.DictReader((d / "band_areas.csv").open()))
+    report = json.loads((d / "report.json").read_text())
+    for tag in ("1849", "2020", "2089"):
+        assert all(float(r[f"area_sigma_{tag}"]) >= 0 for r in rows)
+    assert all(float(r["chi2_per_n"]) > 0 for r in rows)
+    assert "area_gas_co" in rows[0] and "area_gas_co2" in rows[0] and "temperature_gas" not in rows[0]
+    gt = report["gas_temperature"]
+    assert gt["mode"] == "resolved" and gt["from"] == "co2" and not gt["at_bound"]
+    assert 300.0 < gt["T_K"] < 500.0 and gt["sigma_T_K"] < 30.0
+    w = report["weighting"]
+    assert w["method"] == "noise" and w["median_birge_ratio"] > 0 and "Birge" in w["notes"]
+    absorbance = json.loads((chain["path"](chain["absorbance"]) / "dataset.json").read_text())
+    assert "noise_sigma" in absorbance["channels"]
 
 
 def test_the_report_records_a_verified_or_labelled_tangent(chain):

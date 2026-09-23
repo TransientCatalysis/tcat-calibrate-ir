@@ -54,7 +54,15 @@ BAND_DEFAULTS: dict[str, object] = {
     "warm_start": "none",
     "stride": 1,
     "sensitivity": "ift",
+    "weighting": "noise",
+    "gas_temperature": "resolved",
 }
+WEIGHTINGS = ("none", "noise")
+#: `resolved`: one temperature for the dataset from the most isolated gas species,
+#: then held for every species in every frame; `fit`: one temperature per frame,
+#: shared by the species; a number: held at that value in kelvin.
+GAS_TEMPERATURES = ("resolved", "fit")
+OPTIONAL_WINDOWS_ABS = ("noise_frames",)
 ASLS_DEFAULTS = {"baseline_lambda": 1e5, "baseline_p": 0.01, "baseline_iterations": 10}
 SPLINE_DEFAULTS = {"baseline_bases": 6}
 INTEGERS = {"stride", "baseline_iterations", "baseline_bases"}
@@ -121,6 +129,8 @@ def _hashed(args, params: dict) -> dict:
         for name, default in BAND_DEFAULTS.items():
             value = out.get(name, default)
             out[name] = value if isinstance(default, str) else _num(name, value)
+        if out["gas_temperature"] not in GAS_TEMPERATURES:
+            out["gas_temperature"] = _num("gas_temperature", out["gas_temperature"])   # a held kelvin value
         for name, default in ASLS_DEFAULTS.items():
             if out["baseline"] == "asls":
                 out[name] = _num(name, out.get(name, default))
@@ -148,12 +158,22 @@ def _validate(P: dict) -> None:
             raise ToolError(f"{given} are band-fit assumptions and ir-absorbance emits the unbaselined "
                             "absorbance; pass them to the ir-band-area stage")
     else:
+        if "noise_frames" in P:
+            raise ToolError("noise_frames belongs to the ir-absorbance stage, where the noise model is estimated")
         for name, allowed in (("baseline", BASELINES), ("solver", SOLVERS),
-                              ("warm_start", WARM_STARTS), ("sensitivity", SENSITIVITIES)):
+                              ("warm_start", WARM_STARTS), ("sensitivity", SENSITIVITIES),
+                              ("weighting", WEIGHTINGS)):
             if P[name] not in allowed:
                 raise ToolError(f"{name}={P[name]!r}; known: {allowed}")
+        if P["solver"] == "slsqp-reference" and P["weighting"] != "none":
+            raise ToolError("slsqp-reference is the walkthrough verbatim and fits unweighted; pass "
+                            "weighting=none with it, or use solver=trf-jax")
+        gt = P["gas_temperature"]
+        if gt not in GAS_TEMPERATURES and not (isinstance(gt, (int, float)) and 100.0 <= gt <= 2000.0):
+            raise ToolError(f"gas_temperature={gt!r}; known: {GAS_TEMPERATURES} or a value in kelvin (100-2000)")
         for name in BAND_DEFAULTS.keys() | ASLS_DEFAULTS.keys() | SPLINE_DEFAULTS.keys():
-            if name in P and name not in ("baseline", "solver", "warm_start", "sensitivity") \
+            if name in P and name not in ("baseline", "solver", "warm_start", "sensitivity", "weighting",
+                                          "gas_temperature") \
                     and not isinstance(P[name], (int, float)):
                 raise ToolError(f"--param {name}={P[name]!r} is not a number")
         if P["stride"] < 1:
@@ -302,10 +322,35 @@ def _absorbance(ctx: RunContext, routed) -> None:
     else:
         ctx.log("WARNING: the calibration cites no reference file hash; the container's reference is used unverified")
 
+    from tcat_spectra.noise import estimate as estimate_noise
+
     A = np.asarray(absorbance(arrays.values, arrays.reference))
+    # The noise model, from the replicate frames before the first change (or the
+    # window given). Written INTO the container so every consumer weights by it.
+    frames = None
+    if "noise_frames" in ctx.parameters:
+        lo, hi = _parse_window("noise_frames", ctx.parameters["noise_frames"])
+        frames = (int(lo), int(hi) + 1)
+    step = float(arrays.attrs.get("quantisation_step", 1e-5))
+    try:
+        noise = estimate_noise(A, frames=frames, quantisation_step=step,
+                               intensity_scale=float(np.median(arrays.values)))
+    except ValueError as exc:
+        raise ToolError(f"noise model: {exc}")
+    ctx.log(f"noise from frames {noise.quiet_frames[0]}..{noise.quiet_frames[1] - 1}: mean sigma "
+            f"{noise.mean_sigma:.2e}, correlation length {noise.correlation_length:.1f} samples")
     out = SpectralArrays(arrays.wavenumber, A, "absorbance", frame=arrays.frame,
                          attrs={**arrays.attrs, "reference_calibration": cal["calibration_id"],
-                                "conversion": "A = -log10(I / I0), no baseline"})
+                                "conversion": "A = -log10(I / I0), no baseline",
+                                "noise": {"quiet_frames": list(noise.quiet_frames), "n_quiet": noise.n_quiet,
+                                          "mean_sigma": noise.mean_sigma,
+                                          "correlation_length_samples": noise.correlation_length,
+                                          "quantisation_sigma": noise.quantisation_sigma,
+                                          "method": "std of consecutive-frame differences / sqrt(2) over the replicate "
+                                                    "frames before the first change; AR(1) correlation length from the "
+                                                    "residual lag-1 autocorrelation along the axis; quantisation floor added "
+                                                    "in quadrature; reference-error prior = the same per-spectrum sigma"}},
+                         extra={"noise_sigma": noise.sigma, "sigma_reference": noise.sigma_reference})
     write_spectra(ctx.workdir / "absorbance.zarr.zip", out)
 
     derived = dict(document)
@@ -313,9 +358,23 @@ def _absorbance(ctx: RunContext, routed) -> None:
     derived["dataset_id"] = f"{document['dataset_id']}-abs"
     derived["calibration_ref"] = f"art://{cal['calibration_id']}"
     derived["channels"] = channel_documents(
-        out, uncertainty={"kind": "none", "noise_model": {"family": "unknown",
-                          "notes": "Propagated from single-beam intensities whose noise the export does not state."}},
+        out, uncertainty={"kind": "sigma_column", "column": "noise_sigma",
+                          "noise_model": {"family": "gaussian_heteroscedastic",
+                                          "parameters": {"correlation_length_samples": noise.correlation_length,
+                                                         "quiet_frames": list(noise.quiet_frames),
+                                                         "quantisation_sigma": noise.quantisation_sigma},
+                                          "notes": "Per-wavenumber sigma estimated from the replicate frames before the first "
+                                                   "change (array noise_sigma), correlated along the axis with the stated AR(1) "
+                                                   "length. The reference spectrum's own error is a common-mode offset that "
+                                                   "frame differences cannot see; its prior width is the array sigma_reference "
+                                                   "and it is propagated by the band stage's sensitivity block, not here."}},
         notes="Decadic absorbance against the cited reference spectrum; NO baseline applied.")
+    derived["channels"]["noise_sigma"] = {"units": "1", "quantity": "absorbance_sigma",
+                                          "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
+                                          "notes": f"Frame-to-frame noise per wavenumber from {noise.n_quiet} replicate frames."}
+    derived["channels"]["sigma_reference"] = {"units": "1", "quantity": "log10_reference_sigma_prior",
+                                              "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
+                                              "notes": "Prior width for an error in log10 I0(nu), used by the marginalisation."}
     derived["files"] = _entries(ctx.workdir, ["absorbance.zarr.zip"],
                                 absorbance_zarr_zip={"format": "zarr", "shape": list(out.shape)})
     derived["corrections_applied"] = list(document.get("corrections_applied") or []) + [{
@@ -335,6 +394,56 @@ def _absorbance(ctx: RunContext, routed) -> None:
 
 # ------------------------------------------------------- stage 2: band areas
 
+def _spec_gas(spec: dict):
+    """The gas-phase species a band model-spec declares, or None."""
+    from tcat_spectra.bandfit import GasTemplates
+
+    gas = (spec.get("extensions") or {}).get("gas_species") or []
+    if not gas:
+        return None
+    species = tuple(g["species"] for g in gas)
+    T_b = gas[0].get("T_bounds", [250.0, 800.0]); w_b = gas[0].get("width_bounds", [2.0, 16.0])
+    return GasTemplates(species, T_bounds=(float(T_b[0]), float(T_b[1])), width_bounds=(float(w_b[0]), float(w_b[1])))
+
+
+def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
+    """Resolve the `gas_temperature` parameter into the templates' T handling and a report block.
+
+    `resolved`: the gas has one temperature for the run, so it is estimated ONCE, from
+    the species whose envelope is most isolated from the surface bands (the spec names
+    it; else the largest anchor gap wins), jointly over up to 48 frames, and held for
+    every species in every frame. `fit`: one T per frame, shared by the species. A
+    number: held at that value."""
+    from dataclasses import replace
+
+    from tcat_spectra.gas import fit_temperature, isolation
+
+    if mode == "fit":
+        return gas, {"mode": "fit", "notes": "one rotational temperature per frame, shared by the gas species"}
+    if isinstance(mode, (int, float)):
+        return replace(gas, T_fixed=float(mode)), {"mode": "held", "T_K": float(mode)}
+    ext = spec.get("extensions") or {}
+    named = (ext.get("gas_temperature") or {}).get("from") if isinstance(ext.get("gas_temperature"), dict) else None
+    species = named if named in gas.species else max(gas.species, key=lambda s: isolation(s, anchors))
+    # Up to 48 frames spread over the run, on the RAW absorbance: the local linear
+    # baseline inside the window stands in for the global correction so that the
+    # temperature does not inherit the baseline method's choice.
+    idx = np.unique(np.linspace(0, A.shape[0] - 1, min(48, A.shape[0])).astype(int))
+    T, sigma_T, width, chi2, n_obs = fit_temperature(wn, A[idx], species, sigma=sigma, rho=rho,
+                                                     T_bounds=gas.T_bounds, width_bounds=gas.width_bounds,
+                                                     T0=gas.T0, width0=gas.width0)
+    at_bound = not (gas.T_bounds[0] + 1e-3 < T < gas.T_bounds[1] - 1e-3)
+    ctx.log(f"gas temperature from {species}: {T:.1f} K (sigma {sigma_T:.1f}) over {len(idx)} frames, "
+            f"width {width:.2f} cm-1, chi2/n {chi2 / n_obs:.2f}" + (" -- AT A BOUND" if at_bound else ""))
+    if at_bound or not sigma_T < 100.0:
+        ctx.log(f"WARNING: the run's gas temperature is not resolved by {species} (sigma {sigma_T:.0f} K); "
+                f"every gas area is conditional on it -- pass gas_temperature=<K> from the cell thermocouple")
+    rep = {"mode": "resolved", "from": species, "T_K": T, "sigma_T_K": sigma_T, "width_cm1": width,
+           "frames": int(len(idx)), "chi2_per_n": chi2 / n_obs, "at_bound": at_bound,
+           "isolation_cm1": {s: isolation(s, anchors) for s in gas.species}}
+    return replace(gas, T_fixed=T), rep
+
+
 def _spec_bands(spec: dict):
     """Anchors, centre boxes, width boxes and eta from a band model-spec."""
     ext = spec.get("extensions") or {}
@@ -344,10 +453,11 @@ def _spec_bands(spec: dict):
     anchors = np.array([b["anchor_cm1"] for b in bands], dtype=float)
     order = np.argsort(anchors)
     anchors = anchors[order]
-    free = {f["name"]: f for f in spec.get("free_parameters", [])}
+    free = {f["name"]: f for f in spec.get("free_parameters", [])
+            if f["name"].startswith(("mu_", "h_", "w_"))}
     p = len(anchors)
     if len(free) != 3 * p:
-        raise ToolError(f"free_parameters lists {len(free)} entries for {p} bands; expected 3 per band")
+        raise ToolError(f"free_parameters lists {len(free)} band entries for {p} bands; expected 3 per band")
     names = list(free)
     mu = [free[n] for n in names if n.startswith("mu_")]
     w = [free[n] for n in names if n.startswith("w_")]
@@ -407,9 +517,27 @@ def _band_areas(ctx: RunContext, routed) -> None:
     wn = arrays.wavenumber[wn_mask]
     A = arrays.values[np.ix_(frames, np.flatnonzero(wn_mask))]
     anchors, centre_bounds, fwhm_bounds, eta = _spec_bands(spec)
+    gas = _spec_gas(spec)
     p = len(anchors)
     if anchors.min() < wn.min() or anchors.max() > wn.max():
         raise ToolError("an anchor lies outside the analysed wavenumber window")
+    sigma = rho = None
+    if P["weighting"] == "noise":
+        if "noise_sigma" not in arrays.extra:
+            raise ToolError("weighting=noise needs the absorbance container's noise_sigma array; re-run "
+                            "ir-absorbance with the current tool, or pass weighting=none")
+        sigma = np.asarray(arrays.extra["noise_sigma"])[wn_mask]
+        L = float((arrays.attrs.get("noise") or {}).get("correlation_length_samples", 0.0))
+        rho = float(np.exp(-1.0 / L)) if L > 0 else 0.0
+    if gas is not None and P["solver"] == "slsqp-reference":
+        raise ToolError("slsqp-reference is the walkthrough verbatim and knows no gas-phase templates; "
+                        "use solver=trf-jax with this spec")
+    gas_temperature_report = None
+    if gas is not None:
+        # The run's temperature comes from EVERY frame of the container, not the analysed
+        # window: a window before the dose holds no gas and would leave T unresolved.
+        gas, gas_temperature_report = _gas_temperature(ctx, spec, gas, P["gas_temperature"], wn,
+                                                       arrays.values[:, wn_mask], anchors, sigma, rho)
 
     # --- baseline (the assumption), then the fit -----------------------------
     hyper = {}
@@ -419,14 +547,15 @@ def _band_areas(ctx: RunContext, routed) -> None:
     if P["baseline"] == "joint-spline":
         basis = bspline_basis(wn, n_bases=P["baseline_bases"])
     Y = correct_frames(A, P["baseline"], **hyper)
-    ctx.log(f"{len(frames)} frames (stride {P['stride']}) x {len(wn)} wavenumbers; {p} bands; "
-            f"baseline={P['baseline']} solver={P['solver']}")
+    ctx.log(f"{len(frames)} frames (stride {P['stride']}) x {len(wn)} wavenumbers; {p} bands"
+            + (f" + {gas.n} gas species" if gas else "") + f"; baseline={P['baseline']} solver={P['solver']} "
+            f"weighting={P['weighting']}" + (f" (rho {rho:.3f})" if sigma is not None else ""))
     if P["solver"] == "slsqp-reference":
         fits = [fit_frame_slsqp(wn, Y[i], anchors, eta=eta, centre_bounds=centre_bounds,
                                 fwhm_bounds=fwhm_bounds) for i in range(len(frames))]
     else:
         fits = fit_frames_trf(wn, Y, anchors, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
-                              basis=basis, warm_start=P["warm_start"])
+                              basis=basis, gas=gas, sigma=sigma, rho=rho, warm_start=P["warm_start"])
     thetas = np.array([f.theta for f in fits])
     converged = np.array([f.converged for f in fits])
     ctx.log(f"converged {int(converged.sum())}/{len(fits)}; worst projected gradient "
@@ -457,6 +586,41 @@ def _band_areas(ctx: RunContext, routed) -> None:
                                        "height": "Fitted peak height (absorbance).",
                                        "fwhm": "Fitted full width at half maximum.",
                                        "centre": "Fitted centre; compare with the anchor to see drift against its box."}[q]}
+    if sigma is not None:
+        for j in range(p):
+            key = f"area_sigma_{tags[j]}"
+            cols[key] = np.array([f.area_sigma[j] for f in fits])
+            channels[key] = {"units": "cm-1", "quantity": "band_area_sigma", "wavenumber_cm-1": float(anchors[j]),
+                             "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
+                             "notes": "Linearised CONDITIONAL standard error of the area from the whitened Jacobian "
+                                      "(noise model of the absorbance, AR(1) along the axis); conditional on the "
+                                      "baseline, band list and line shape."}
+        cols["chi2_per_n"] = np.array([f.chi2 / len(wn) for f in fits])
+        channels["chi2_per_n"] = {"units": "1", "quantity": "reduced_chi_square",
+                                  "uncertainty": {"kind": "none", "noise_model": {"family": "exact"}},
+                                  "notes": "Whitened residual sum of squares over the number of wavenumbers; ~1 where "
+                                           "the model explains the frame to the noise, larger where it does not."}
+    if gas is not None:
+        for gi, s in enumerate(gas.species):
+            for q, unit, qty, values, note in (
+                    ("area", "cm-1", "gas_area", np.array([f.gas_areas[gi] for f in fits]),
+                     "amplitude x integral of the envelope at the fitted temperature and width"),
+                    ("width", "cm-1", "gas_line_width", np.array([gas.widths(f.gas)[gi] for f in fits]),
+                     "Gaussian FWHM of the fitted lines")):
+                key = f"{q}_gas_{s}"
+                cols[key] = values
+                channels[key] = {"units": unit, "quantity": qty, "species": s.upper(), "uncertainty": conditional,
+                                 "notes": f"Gas-phase {s.upper()} fitted as one rovibrational envelope: {note}."}
+            if gas.n_T == gas.n:
+                key = f"temperature_gas_{s}"
+                cols[key] = np.array([gas.temperatures(f.gas)[gi] for f in fits])
+                channels[key] = {"units": "K", "quantity": "gas_temperature", "species": s.upper(), "uncertainty": conditional,
+                                 "notes": f"Rotational temperature of the fitted {s.upper()} envelope."}
+        if gas.n_T == 1:                                   # fitted per frame, shared; a held T is in the report
+            cols["temperature_gas"] = np.array([f.gas[gas.n] for f in fits])
+            channels["temperature_gas"] = {"units": "K", "quantity": "gas_temperature", "uncertainty": conditional,
+                                           "notes": "One rotational temperature shared by every gas-phase envelope "
+                                                    "(the species share a cell). The best-resolved envelope sets it."}
     for j in range(p):
         key = f"resolution_{tags[j]}"
         cols[key] = resolution[:, j]
@@ -486,6 +650,19 @@ def _band_areas(ctx: RunContext, routed) -> None:
         "frames": {"n_fitted": int(len(frames)), "first": int(frames[0]), "last": int(frames[-1]),
                    "stride": P["stride"]},
         "baseline": {"method": P["baseline"], **hyper, **({"n_bases": P["baseline_bases"]} if basis is not None else {})},
+        "weighting": {"method": P["weighting"], **({
+            "mean_sigma": float(np.mean(sigma)), "rho": rho,
+            "median_chi2_per_n": float(np.median([f.chi2 for f in fits]) / len(wn)),
+            # Birge ratio: sqrt(chi2 / dof). area_sigma is CONDITIONAL on the band model
+            # being right; where the ratio exceeds 1 the residual carries model error the
+            # noise model does not, and the conventional correction is to multiply every
+            # sigma by it (Birge 1932). Reported, not applied, so the two are separable.
+            "median_birge_ratio": float(np.median([np.sqrt(f.chi2 / max(len(wn) - len(f.u), 1)) for f in fits])),
+            "notes": "area_sigma_* is conditional on the band model and the noise model; multiply by the "
+                     "frame's sqrt(chi2_per_n) (Birge ratio) for a sigma that also carries the model misfit."}
+            if sigma is not None else {})},
+        "gas_species": (list(gas.species) if gas else []),
+        **({"gas_temperature": gas_temperature_report} if gas_temperature_report else {}),
         "solver": {"name": P["solver"], "warm_start": P["warm_start"], "converged": int(converged.sum()),
                    "worst_projected_gradient": float(max(f.grad_norm for f in fits)),
                    "median_nfev": float(np.median([f.n_steps for f in fits]))},
@@ -498,7 +675,8 @@ def _band_areas(ctx: RunContext, routed) -> None:
         "area_constant": float(area_constant(eta)),
     }
     if P["sensitivity"] == "ift":
-        report["sensitivity"] = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper)
+        report["sensitivity"] = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper,
+                                             gas=gas, sigma=sigma, rho=rho, basis=basis)
     (ctx.workdir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     # --- the dataset document ------------------------------------------------
@@ -534,7 +712,8 @@ def _band_areas(ctx: RunContext, routed) -> None:
     ctx.log(f"wrote band_areas.csv ({len(frames)} rows, {len(cols)} columns) and report.json")
 
 
-def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper) -> dict:
+def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper, *, gas=None,
+                 sigma=None, rho=0.0, basis=None) -> dict:
     """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames."""
     from tcat_spectra.baseline import rubberband_support
     from tcat_spectra.bandfit import fit_frames_trf
@@ -542,11 +721,12 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     from tcat_spectra.sensitivity import (batched_area_sensitivities, batched_asls_chain, fd_refit_check,
                                           verdict)
 
-    thetas = np.array([f.theta for f in fits])
-    free = np.array([~f.refused_columns() for f in fits])
+    thetas = np.array([f.u for f in fits])
+    free = np.array([~f.refused_columns_full() for f in fits])
     F, n = Y.shape
     p = len(anchors)
-    d_eta, d_y, cond = batched_area_sensitivities(wn, Y, thetas, free, eta=eta)
+    d_eta, d_y, cond = batched_area_sensitivities(wn, Y, thetas, free, eta=eta, gas=gas, sigma=sigma, rho=rho,
+                                                  basis=basis)
     ctx.log(f"IFT tangents for {F} frames; masked-Hessian condition max {cond.max():.1e}")
 
     # Chain rule through the baseline: y = A - b(A).  d area / d A = d_y @ (I - db/dA).
@@ -588,7 +768,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     for i in audit_frames:
         def refit(ph, i=i):
             return fit_frames_trf(wn, Y[i][None], anchors, eta=float(ph["eta"]), centre_bounds=centre_bounds,
-                                  fwhm_bounds=fwhm_bounds)[0].areas
+                                  fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis)[0].areas
         fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"eta": np.asarray(eta)}, ["eta"], rel_step=2e-3)["eta"]
     source, audit = verdict({k: d_eta[int(k.split("_")[1])] for k in fd}, fd, tol=0.05)
     ctx.log(f"FD audit on frames {audit_frames}: {source} "
