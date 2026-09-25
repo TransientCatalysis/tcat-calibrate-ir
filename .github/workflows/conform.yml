@@ -26,6 +26,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Define tcat_ref (sibling branch matching)
+        # Repository-local code, and NO credential in this step: it only writes the
+        # function; the install steps that call it already hold HUB_TOKEN.
+        run: |
+          cat > "$RUNNER_TEMP/tcat_ref.sh" <<'TCAT_REF'
+          # Cross-repository changes (COLLABORATION.md): on a pull request, a sibling is
+          # installed from the branch of the SAME NAME when that branch exists, so a change
+          # spanning several repositories goes green in each of them before any merges;
+          # otherwise from main. Existence is checked explicitly, never by falling back on
+          # an install FAILURE -- that would test main whenever the branch is broken, and
+          # report green on code nobody asked about.
+          tcat_ref() {
+            local b="${GITHUB_HEAD_REF:-}" rc=0
+            local url="https://github.com/TransientCatalysis/$1.git"
+            if [ -n "${HUB_TOKEN:-}" ]; then
+              url="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/$1.git"
+            fi
+            if [ -z "$b" ] || [ "$b" = main ]; then echo main; return 0; fi
+            git ls-remote --exit-code --heads "$url" "refs/heads/$b" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) echo "::notice::$1 installed from branch $b, not main" >&2; echo "$b" ;;
+              2) echo main ;;
+              *) echo "::error::could not query $1 for branch $b (git exit $rc)" >&2; return 1 ;;
+            esac
+          }
+          TCAT_REF
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -47,6 +73,7 @@ jobs:
           HUB_TOKEN: ${{ secrets.TCAT_HUB_TOKEN }}
         run: |
           set -euo pipefail
+          . "$RUNNER_TEMP/tcat_ref.sh"
           python -m pip install --upgrade pip
 
           # The data standard FIRST, and from git: the hub depends on it, it is
@@ -54,14 +81,14 @@ jobs:
           # It is public, so this needs no credentials -- which is why the
           # failure it caused looked like a token problem and was not.
           python -m pip install \
-            "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
+            "git+https://github.com/TransientCatalysis/tcat-data-standard.git@$(tcat_ref tcat-data-standard)"
 
           if [ -n "${HUB_TOKEN:-}" ]; then
             HUB="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git"
           else
             HUB="https://github.com/TransientCatalysis/tcat-tool-standard.git"
           fi
-          if ! python -m pip install "git+${HUB}@main"; then
+          if ! python -m pip install "git+${HUB}@$(tcat_ref tcat-tool-standard)"; then
             if [ -z "${HUB_TOKEN:-}" ]; then
               echo "::error::could not install tcat-tool-standard. It is private, and no"
               echo "::error::TCAT_HUB_TOKEN secret is available to this repository."
