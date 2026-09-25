@@ -56,7 +56,7 @@ jobs:
             esac
           }
           TCAT_REF
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
