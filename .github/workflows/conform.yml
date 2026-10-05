@@ -24,7 +24,7 @@ jobs:
   conform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Define tcat_ref (sibling branch matching)
         # Repository-local code, and NO credential in this step: it only writes the
