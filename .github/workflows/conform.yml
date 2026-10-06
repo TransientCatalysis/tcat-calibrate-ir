@@ -24,7 +24,7 @@ jobs:
   conform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Define tcat_ref (sibling branch matching)
         # Repository-local code, and NO credential in this step: it only writes the
@@ -60,7 +60,7 @@ jobs:
             esac
           }
           TCAT_REF
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
