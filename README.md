@@ -26,6 +26,20 @@ The band list comes in as a `model-spec` artifact (`tcat-peaks-ir` mints one fro
 data; `tcat-spec` registers a literature list by hand) because it is a hypothesis
 about the sample, and hypotheses are artifacts, never parameters.
 
+## What it refuses, and what the records say
+
+A band specification whose boxes have no room -- an empty centre box `[c, c]`, an inverted
+width box `[1.0, 0.0]` -- is refused before any frame is fitted, naming the specification,
+the parameter, the band and the bounds.
+
+Each stage's `dataset.json` validates against the data standard (a record that would not
+is refused and nothing is committed). Its `provenance` is the artifact's own id: the record
+the SDK commits beside the document is the provenance, stamped from the code that ran, so
+the document repeats neither a tool version nor a timestamp and two runs of one computation
+write the same bytes. It inherits from its input what is true of the output and not the
+input record's `maturity`, `stewards` or free-text `notes`. The input's own `provenance` may
+be an inline record or the bare artifact id the standard allows; the tool does not read it.
+
 ## What the sensitivity block is
 
 `sensitivity=ift` (the default) differentiates every fitted optimum with respect to

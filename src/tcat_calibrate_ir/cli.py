@@ -271,11 +271,49 @@ def _applied(document: dict) -> set[str]:
     return {c.get("name") for c in (document.get("corrections_applied") or [])}
 
 
-def _tool_block() -> dict:
-    # version is the CONTRACT semver (the schema's pattern); the code's digest is source_digest.
-    return {"name": DECLARED, "version": __version__, "spoke": SPOKE,
-            "source_digest": CALIBRATE.identity.digest, "git_sha": CALIBRATE.identity.git_sha(),
-            "conforming": True, "libraries": CALIBRATE.identity.libraries_record()}
+#: Fields of the input record that are NOT true of the output, so a derived
+#: record does not carry them. `maturity` and `stewards` say how much weight a
+#: record bears and who answers for it: a review of the spectra is not a review of
+#: what was computed from them. `notes` is the narrative of the measurement and
+#: stays with the measurement, which the derived record cites -- and tcat-ingest
+#: does not hash it, so copying it here would put unhashed text into this
+#: artifact's bytes. `provenance` is the input's own.
+NOT_INHERITED = frozenset({"maturity", "stewards", "notes", "provenance"})
+
+
+def _inherit(document: dict) -> dict:
+    """What a derived record takes from the record it was computed from."""
+    return {k: v for k, v in document.items() if k not in NOT_INHERITED}
+
+
+def _source_sentence(document: dict, artifact_id: str) -> str:
+    return (f"Computed from dataset {document.get('dataset_id')} (artifact {artifact_id}). The "
+            "narrative of the measurement -- pretreatment, deviations, why a run was flagged -- "
+            "is in that record's notes and is not repeated here.")
+
+
+def _commit_dataset(ctx: RunContext, derived: dict) -> None:
+    """Validate the derived record, then write it.
+
+    Its `provenance` is this artifact's own id. The record the SDK commits beside
+    the document, in the same atomic rename, IS the provenance, stamped from the
+    code that ran; repeating it inline would need a wall-clock `created_at` in a
+    payload whose id promises fixed bytes. This function's predecessor instead
+    spread the INPUT's inline record under this tool's block -- inheriting that
+    record's timestamp, notes and autonomy level, and failing with a TypeError on
+    a dataset whose provenance is the bare id the data standard also allows.
+
+    The declaration says the output validates against `dataset`, so a record
+    that does not is refused here and nothing is committed.
+    """
+    from tcat_data import validate_dataset
+
+    derived["provenance"] = ctx.artifact_id
+    report = validate_dataset(derived)
+    if not report.ok:
+        raise ToolError("the derived dataset record does not validate against the data standard, so "
+                        f"nothing is committed:\n{report.render()}")
+    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
 
 
 def _entries(workdir: Path, names: list[str], **extra_by_name) -> list[dict]:
@@ -289,17 +327,6 @@ def _entries(workdir: Path, names: list[str], **extra_by_name) -> list[dict]:
         extra = extra_by_name.get(name.replace(".", "_"), {})
         out.append(ManifestEntry.from_file(workdir / name, repo_root=workdir, **extra).to_dict())
     return out
-
-
-def _provenance(document: dict, ctx: RunContext) -> dict:
-    return {
-        **document.get("provenance", {}),
-        "artifact_id": ctx.artifact_id,
-        "tool": _tool_block(),
-        "inputs": list(ctx.inputs),
-        "parameters": dict(ctx.parameters),
-        "durability": ctx.durability,
-    }
 
 
 def _select(arrays, params: dict):
@@ -390,7 +417,7 @@ def _absorbance(ctx: RunContext, routed) -> None:
                          extra={"noise_sigma": noise.sigma, "sigma_reference": noise.sigma_reference})
     write_spectra(ctx.workdir / "absorbance.zarr.zip", out)
 
-    derived = dict(document)
+    derived = _inherit(document)
     derived["layer"] = "derived"
     derived["dataset_id"] = f"{document['dataset_id']}-abs"
     derived["calibration_ref"] = f"art://{cal['calibration_id']}"
@@ -420,12 +447,11 @@ def _absorbance(ctx: RunContext, routed) -> None:
                        "calibration names (the export's column 1). No baseline, no smoothing, no reordering.",
         "artifact_ref": f"art://{cal['calibration_id']}",
     }]
-    derived["provenance"] = _provenance(document, ctx)
-    derived["notes"] = ((document.get("notes") or "").strip()
-                        + "\n\nDERIVED by tcat-calibrate-ir (ir-absorbance): single-beam intensity to decadic "
-                          "absorbance against the cited reference. The baseline is deliberately NOT applied here; "
-                          "it is a modelling assumption hashed at the band stage.").strip()
-    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
+    derived["notes"] = ("DERIVED by tcat-calibrate-ir (ir-absorbance): single-beam intensity to decadic "
+                        "absorbance against the cited reference. The baseline is deliberately NOT applied here; "
+                        "it is a modelling assumption hashed at the band stage. "
+                        + _source_sentence(document, ctx.inputs[idx]))
+    _commit_dataset(ctx, derived)
     ctx.log(f"wrote absorbance.zarr.zip {A.shape} (range {A.min():.4f} .. {A.max():.4f})")
 
 
@@ -528,6 +554,39 @@ def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
     return replace(gas, T_fixed=T, width_fixed=width), rep
 
 
+def _require_boxes(spec: dict, free: dict, anchors) -> None:
+    """Refuse a band specification with a box no bounded fit can use, BY NAME.
+
+    Every `mu_*`, `h_*` and `w_*` entry needs `bounds: [lower, upper]` with two
+    finite numbers and lower < upper. An empty box (`[c, c]`) or an inverted one
+    (`[1.0, 0.0]`) used to reach the solver and come back as a traceback from
+    inside the optimiser that named no band. Checked before any frame is read.
+    """
+    what = {"mu": "centre", "h": "height", "w": "width (FWHM)"}
+    problems = []
+    for name, entry in free.items():
+        bounds = entry.get("bounds")
+        try:
+            lo, hi = (float(b) for b in bounds)
+        except (TypeError, ValueError):
+            problems.append(f"`{name}`: bounds {bounds!r} are not a [lower, upper] pair of numbers")
+            continue
+        if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+            continue
+        kind = ("not finite" if not (math.isfinite(lo) and math.isfinite(hi))
+                else "empty" if lo == hi else "inverted")
+        problems.append(f"`{name}` (the {what[name.split('_', 1)[0]]} of band {name.split('_', 1)[1]}): "
+                        f"bounds [{lo}, {hi}] are {kind}")
+    if problems:
+        raise ToolError(
+            f"model-spec {spec.get('spec_id')}: {len(problems)} free parameter(s) have a box no fit can "
+            "use (a bounded fit needs lower < upper):\n  " + "\n  ".join(problems)
+            + f"\nThe specification's anchors are {[float(a) for a in anchors]} cm-1. Nothing was fitted. "
+            "Give each band a centre box and a width box with room in them: by hand in the specification, "
+            "or by re-running tcat-peaks-ir with a current build, which sizes a lone band's boxes from a "
+            "declared spacing.")
+
+
 def _spec_bands(spec: dict):
     """Anchors, centre boxes, width boxes and eta from a band model-spec."""
     ext = spec.get("extensions") or {}
@@ -547,6 +606,7 @@ def _spec_bands(spec: dict):
     w = [free[n] for n in names if n.startswith("w_")]
     if len(mu) != p or len(w) != p:
         raise ToolError("free_parameters must name mu_*, h_* and w_* for every band")
+    _require_boxes(spec, free, anchors)
     centre_bounds = np.array([m["bounds"] for m in mu], dtype=float)[order]
     fwhm_bounds = np.array([x["bounds"] for x in w], dtype=float)[order]
     eta = float((ext.get("lineshape") or {}).get("eta", 0.5))
@@ -835,7 +895,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
     _write_table(ctx.workdir / "band_areas.csv", cols)
 
     # --- the dataset document ------------------------------------------------
-    derived = dict(document)
+    derived = _inherit(document)
     derived["layer"] = "derived"
     derived["dataset_id"] = f"{document['dataset_id']}-bands"
     derived["channels"] = channels
@@ -857,13 +917,12 @@ def _band_areas(ctx: RunContext, routed) -> None:
                         f"within its boxes by {P['solver']}; areas from the closed form {float(area_constant(eta)):.4f} h w."),
         "artifact_ref": f"art://{ctx.inputs[sidx]}",
     }]
-    derived["provenance"] = _provenance(document, ctx)
-    derived["notes"] = ((document.get("notes") or "").strip()
-                        + f"\n\nDERIVED by tcat-calibrate-ir (ir-band-area): per-band integrated areas, heights, widths, "
-                          f"centres and resolution scores versus frame, one row per fitted frame. Areas are proportional "
-                          f"to the amount of the absorbing species only up to unknown extinction coefficients (ir-coverage). "
-                          f"report.json carries the convergence certificates and, under sensitivity=ift, d(area)/d(assumption).").strip()
-    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
+    derived["notes"] = ("DERIVED by tcat-calibrate-ir (ir-band-area): per-band integrated areas, heights, widths, "
+                        "centres and resolution scores versus frame, one row per fitted frame. Areas are proportional "
+                        "to the amount of the absorbing species only up to unknown extinction coefficients (ir-coverage). "
+                        "report.json carries the convergence certificates and, under sensitivity=ift, d(area)/d(assumption). "
+                        + _source_sentence(document, ctx.inputs[idx]))
+    _commit_dataset(ctx, derived)
     ctx.log(f"wrote band_areas.csv ({len(frames)} rows, {len(cols)} columns) and report.json")
 
 
