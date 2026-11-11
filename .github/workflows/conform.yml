@@ -115,7 +115,7 @@ jobs:
           python -m pip install -e ".[fit,dev]"
 
       - name: Test
-        run: python -m pytest -q -m "not slow and not needs_data"
+        run: python -m pytest -q -m "not slow"
 
       - name: Conform
         # Black-box: runs the installed command and inspects behaviour. A Rust or

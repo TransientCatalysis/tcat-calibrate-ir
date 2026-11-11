@@ -44,6 +44,5 @@ testpaths = ["tests"]
 addopts = "-ra"
 markers = [
     "conformance: runs tcat-conform against the installed command",
-    "needs_data: requires measured IR data that is not public, checked out beside this repository",
     "slow: a full-campaign run against real data; tens of seconds to minutes",
 ]

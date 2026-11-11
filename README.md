@@ -47,8 +47,7 @@ V_cond <= V_marg <= V_env bracket.
 ```bash
 pip install -e ".[fit,dev]"        # needs tcat-tool-standard, tcat-data-standard, tcat-spectra
 tcat-conform tcat-calibrate-ir --as tcat-calibrate
-pytest -q -m "not slow and not needs_data"
-TCAT_STORE=~/tcat-stores/ir-chain python examples/run_chain.py    # the whole chain; needs measured data that is not public (a synthetic IR example is planned)
+pytest -q
 ```
 
 ## Provenance of the method
