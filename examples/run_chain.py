@@ -1,5 +1,13 @@
 #!/usr/bin/env python
-"""The IR chain end to end on a fresh store, against the private data spoke.
+"""The IR chain end to end on a fresh store, against a measured data spoke.
+
+NOTE: THIS EXAMPLE NEEDS DATA THAT IS NOT PUBLIC. It reads a manifest and a
+reference-spectrum calibration record from a data spoke (``tcat-data-psu-ir``)
+checked out beside this repository; that spoke holds measured spectra and is
+not released, so without it the script stops at its first line of work with
+"private data spoke not found". A synthetic IR example that anyone can run is
+planned; until it lands, read this file for the ORDER of the chain and the
+command lines, which are the same on any 2-D single-beam dataset.
 
     TCAT_STORE=~/tcat-stores/ir-chain python examples/run_chain.py
 
