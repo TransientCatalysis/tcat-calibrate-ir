@@ -50,11 +50,11 @@ SENSITIVITIES = ("none", "ift")
 #: canonicalised AWAY under ir-absorbance, where an explicit value is refused.
 BAND_DEFAULTS: dict[str, object] = {
     # rubberband stays the default on evidence, not habit: joint-spline was tried as the
-    # default on 2026-09-23 (the principled choice once a likelihood exists, since its
-    # coefficients enter the covariance) and on the 2054 export the six-basis spline and
-    # the ~100 cm-1-wide 1849 band are degenerate -- masked-Hessian condition 1.4e14,
-    # projected gradients to 69 against 0.09, an FD audit at 0.61, and every profile
-    # finding a lower chi-square than the fit (reference moved). A baseline that is not
+    # default (the principled choice once a likelihood exists, since its coefficients
+    # enter the covariance) and on a measured run the spline and one very broad band
+    # were degenerate -- an ill-conditioned masked Hessian, projected gradients orders
+    # of magnitude larger, a failed FD audit, and every profile finding a lower
+    # chi-square than the fit (reference moved). A baseline that is not
     # identifiable jointly with the bands is not a better default; it stays available.
     "baseline": "rubberband",
     "solver": "trf-jax",
@@ -809,7 +809,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
     if P["sensitivity"] == "ift" and coupling is not None:
         # The IFT differentiates a PER-FRAME optimum; a coupled optimum is stationary for
         # the penalised joint objective, not for any frame alone, so the per-frame tangents
-        # are wrong there (measured: FD audit gaps 0.03-0.24 against 1e-3 uncoupled). The
+        # are wrong there (measured: FD audit gaps orders of magnitude above the uncoupled ones). The
         # coupled system's own sensitivities are owed; until then say so rather than mint.
         report["sensitivity"] = {"method": "none", "jacobian_source": "none",
                                  "reason": "not computed for a coupled fit: the per-frame optimum the IFT "
@@ -905,8 +905,8 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             B[xi, s[k + 1]] += t
             d_A[i] = d_y[i] @ (eye - B)
     elif P["baseline"] == "asls":
-        # One jit+vmap over frames, chunked; was a Python loop at 0.33 s/frame
-        # (12 of the campaign notebook's 16 minutes). Same numbers to 1e-10.
+        # One jit+vmap over frames, chunked; was a Python loop that took most of
+        # a notebook's run time. Same numbers to 1e-10.
         d_A, d_lam, d_p = batched_asls_chain(A, d_y, lam=hyper["lam"], p=hyper["p"], n_iter=hyper["n_iter"])
         extra = {"d_area_d_baseline_lambda": d_lam, "d_area_d_baseline_p": d_p}
     else:
@@ -941,7 +941,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     # The refit STARTS FROM THE AUDITED OPTIMUM. A finite difference is a local
     # statement; a refit from the cold start can land in another basin on one side of
     # the perturbation and not the other, and the "derivative" across two basins is a
-    # discontinuity (measured on a split fit: every band's gap 0.14-1.5 on one frame,
+    # discontinuity (measured on a split fit: every band's gap of order one on one frame,
     # from the cold start alone). Restarting at the optimum is also what makes the
     # audit test the tangent rather than the optimiser's path.
     for i in audit_frames:
@@ -1020,8 +1020,8 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
                 + (f"median {np.median(ratios):.2f}, range {min(ratios):.2f}-{max(ratios):.2f}" if ratios else "n/a")
                 + ("; REFERENCE MOVED" if any(b["reference_moved"] for r in profiles.values() for b in r.values()) else ""))
 
-    # Full resolution for every frame is 1999 x 7 x 778 doubles = 87 MB and does
-    # not compress (measured 82 MB): keep it for every 20th frame, keep the frame
+    # Full resolution for every frame is frames x bands x wavenumbers doubles (tens
+    # of MB on a typical run) and does not compress: keep it for every 20th frame, keep the frame
     # mean at full resolution, and keep the 25 cm-1 bins for every frame.
     keep = np.arange(0, F, 20)
     write_arrays(ctx.workdir / "sensitivity.zarr.zip", {

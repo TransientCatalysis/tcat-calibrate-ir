@@ -39,7 +39,7 @@ against a finite-difference refit on three frames, with `jacobian_source` record
 the verdict. Full-resolution arrays land in `sensitivity.zarr.zip` beside the
 artifact; `report.json` summarises per band. This is the analytic form of the
 data-side nuisance column the kinetics stack obtains by finite differences through
-the MS chain (CLAUDE.md task 4b), so the IR chain plugs into the same
+the MS chain, so the IR chain plugs into the same
 V_cond <= V_marg <= V_env bracket.
 
 ## Install and check
@@ -48,15 +48,15 @@ V_cond <= V_marg <= V_env bracket.
 pip install -e ".[fit,dev]"        # needs tcat-tool-standard, tcat-data-standard, tcat-spectra
 tcat-conform tcat-calibrate-ir --as tcat-calibrate
 pytest -q -m "not slow and not needs_data"
-TCAT_STORE=~/tcat-stores/ir-chain python examples/run_chain.py    # the whole chain on the PSU export
+TCAT_STORE=~/tcat-stores/ir-chain python examples/run_chain.py    # the whole chain; needs measured data that is not public (a synthetic IR example is planned)
 ```
 
 ## Provenance of the method
 
-Gunnar L. Sly's (PSU) *Fitting Transient IR Spectra Without Assuming the Chemistry*
+Gunnar L. Sly's (Penn State) *Fitting Transient IR Spectra Without Assuming the Chemistry*
 walkthrough, 2026. `solver=slsqp-reference` is his algorithm verbatim and reproduces
-his frozen outputs (`tcat-data-psu-ir/reference/`) to the solver's own tolerance;
-`trf-jax` reaches a lower residual on 1944 of 1999 frames of the 2054 export. The
+his frozen outputs to the solver's own tolerance; `trf-jax` reaches a lower residual
+on nearly every frame of the same measured run. The
 bounds his notebook imposes make its ordering constraints redundant, which is why
 this tool can use a plain box-constrained least squares.
 

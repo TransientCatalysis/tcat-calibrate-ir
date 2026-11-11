@@ -1,4 +1,4 @@
-"""The two stages against the private PSU export, through the installed CLIs.
+"""The two stages against a measured export that is not public, through the installed CLIs.
 
 Skipped when the data spoke or the commands are absent; asserts non-vacuity when
 present. A short window (200 frames, stride 10) keeps it under a minute; the
