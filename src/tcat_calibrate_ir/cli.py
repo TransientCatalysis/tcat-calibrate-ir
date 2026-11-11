@@ -143,7 +143,8 @@ def _hashed(args, params: dict) -> dict:
     is recorded exactly where it is made and an inert value cannot fork an id.
     The declared parameters this implementation does not vary
     (``interpolation``, ``floor_policy``) are hashed at their canonical value and
-    refused at run time at any other -- never hashed unread (fragile 47).
+    refused at run time at any other -- never hashed unread: a hashed
+    parameter the code ignores gives two ids to one computation.
     """
     out = dict(params)
     # ir-absorbance is the default: the stage every IR analysis enters by, and the
@@ -173,7 +174,8 @@ def _hashed(args, params: dict) -> dict:
 
 def _validate(P: dict) -> None:
     """Every refusal, before any work. Explicit unimplemented values are refused
-    rather than silently mapped to what is implemented (fragile 19)."""
+    rather than silently mapped to what is implemented, so an id never
+    claims a treatment the run did not apply."""
     sm = P["sensor_model"]
     if sm not in SENSOR_MODELS:
         raise ToolError(f"sensor_model={sm!r} is not one this implementation knows; known: {SENSOR_MODELS}")
