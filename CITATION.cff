@@ -5,7 +5,7 @@ abstract: >-
   tcat-calibrate-ir. Replace this with what this spoke implements and which declared tool it conforms to.
 type: software
 version: 0.2.0
-date-released: "2026-09-22"
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-calibrate-ir"
 keywords:
