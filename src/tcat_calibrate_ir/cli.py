@@ -86,6 +86,10 @@ SPLINE_DEFAULTS = {"baseline_bases": 6}
 INTEGERS = {"stride", "baseline_iterations", "baseline_bases"}
 CANONICALISED_AWAY_AT = {"smoothness": 0.0}
 OPTIONAL_WINDOWS = ("frames", "window_cm1")
+#: The --param keys this implementation reads (the SDK refuses any other by name).
+KNOWN_PARAMETERS = frozenset({"sensor_model", "interpolation", "floor_policy", "noise_frames",
+                              *BAND_DEFAULTS, *ASLS_DEFAULTS, *SPLINE_DEFAULTS,
+                              *CANONICALISED_AWAY_AT, *OPTIONAL_WINDOWS})
 
 CORRECTION_ABSORBANCE = "beer_lambert_absorbance"
 CORRECTION_BANDS = "pseudo_voigt_band_fit"
@@ -1225,6 +1229,9 @@ CALIBRATE = Tool(
     max_inputs=5,
     add_arguments=_arguments,
     hashed_parameters=_hashed,
+    # Every --param key this implementation reads; any other is refused by name
+    # before an id is computed, rather than hashed and ignored.
+    known_parameters=KNOWN_PARAMETERS,
     artifact_name=_name,
     default_durability="durable",
     notes="tcat-calibrate-ir. Inputs routed by document kind: one dataset, plus an ir_reference calibration "

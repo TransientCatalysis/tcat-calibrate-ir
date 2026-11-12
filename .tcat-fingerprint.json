@@ -3,8 +3,8 @@
   "format": 2,
   "packages": {
     "tcat_calibrate_ir": {
-      "version": "0.1.0",
-      "digest": "3de35eb9679d071f2bccefff5f65d3efce7a2cf293488dea819210550c9b97f9",
+      "version": "0.2.0",
+      "digest": "5f3b474099c35620329b2bb2b089a0b3e838132d8f15707ff0bb094beb01ce46",
       "files": 2
     }
   }

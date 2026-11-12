@@ -5,4 +5,4 @@ moves when a hashed parameter is added or an accepted value changes -- never
 for a bug fix; the source digest already tells two implementations apart.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

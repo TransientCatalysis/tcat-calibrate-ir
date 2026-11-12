@@ -1,15 +1,27 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-calibrate-ir"
-version = "0.1.0"
+dynamic = ["version"]
 description = "tcat-calibrate-ir: Raw single-beam IR spectra to absorbance (sensor_model=ir-absorbance), and absorbance plus a band model-spec to per-band areas, widths, centres and resolution scores versus time (sensor_model=ir-band-area) -- the transient-IR calibration chain."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # The tool standard for the SDK and declarations, the data standard for the
 # records, and tcat-spectra for every number. tcat-* siblings are on GitHub,
 # not PyPI -- install them from git first (CI shows the order), or editable
@@ -19,12 +31,12 @@ authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # dependencies: a tool that installs and then fails on its first call is not
 # installed. `fit` stays, empty, so an install command naming it still works.
 dependencies = [
-    "tcat-tool-standard>=0.6",
-    "tcat-data-standard>=0.5",
-    "tcat-spectra[fit]>=0.1",
-    "numpy",
-    "scipy",
-    "jax>=0.4",
+    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...)
+    "tcat-data-standard>=0.12",     # validate_dataset, ManifestEntry
+    "tcat-spectra[fit]>=0.2",       # paired boxes, height caps, the container
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.30",
     "zarr>=3",
 ]
 
@@ -43,8 +55,17 @@ Homepage = "https://github.com/TransientCatalysis/tcat-calibrate-ir"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
 "Library" = "https://github.com/TransientCatalysis/tcat-spectra"
 
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_calibrate_ir.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
+[tool.setuptools.package-data]
+tcat_calibrate_ir = ["_tcat_build.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
