@@ -15,14 +15,21 @@ authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # not PyPI -- install them from git first (CI shows the order), or editable
 # from a checkout. Deliberately NOT tcat-kinetics: this tool reads its inputs
 # through tcat_spectra, so a kinetics fix never re-hashes an IR artifact.
+# Every run reads a Zarr container and fits with scipy and jax, so they are hard
+# dependencies: a tool that installs and then fails on its first call is not
+# installed. `fit` stays, empty, so an install command naming it still works.
 dependencies = [
     "tcat-tool-standard>=0.6",
     "tcat-data-standard>=0.5",
-    "tcat-spectra>=0.1",
+    "tcat-spectra[fit]>=0.1",
+    "numpy",
+    "scipy",
+    "jax>=0.4",
+    "zarr>=3",
 ]
 
 [project.optional-dependencies]
-fit = ["tcat-spectra[fit]"]
+fit = []
 dev = ["pytest>=7"]
 
 [project.scripts]
