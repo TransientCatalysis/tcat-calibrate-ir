@@ -909,6 +909,11 @@ def _band_areas(ctx: RunContext, routed) -> None:
         **({"coupling": coupling} if coupling else {}),
         "assignment": _assignment(cols, tags, anchors, gas, fits, sigma is not None),
         "solver": {"name": P["solver"], "warm_start": P["warm_start"], "converged": int(converged.sum()),
+                   # Frames whose exact trust-region step failed its SVD and were re-solved
+                   # with lsmr (tcat_spectra.bandfit.fit_frames_trf); their `converged` is
+                   # the retry's own.
+                   "frames_lsmr_after_svd_failure": int(sum(
+                       getattr(f, "trust_region_solver", "exact") != "exact" for f in fits)),
                    "worst_projected_gradient": float(max(f.grad_norm for f in fits)),
                    "median_nfev": float(np.median([f.n_steps for f in fits]))},
         "per_band": [{"anchor_cm1": float(anchors[j]), "mean_area": float(cols[f"area_{tags[j]}"].mean()),
