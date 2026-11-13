@@ -24,7 +24,7 @@ jobs:
   conform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Define tcat_ref (sibling branch matching)
         # Repository-local code, and NO credential in this step: it only writes the
@@ -60,7 +60,7 @@ jobs:
             esac
           }
           TCAT_REF
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -111,7 +111,7 @@ jobs:
             exit 1
           fi
           # The library every number comes from; private, same token scope as the hub.
-          python -m pip install "git+${HUB%/tcat-tool-standard.git}/tcat-spectra.git@main"
+          python -m pip install "git+${HUB%/tcat-tool-standard.git}/tcat-spectra.git@$(tcat_ref tcat-spectra)"
           python -m pip install -e ".[fit,dev]"
 
       - name: Test
