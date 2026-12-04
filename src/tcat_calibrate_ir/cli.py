@@ -49,14 +49,15 @@ SENSITIVITIES = ("none", "ift")
 #: The band-stage parameters and their defaults. Hashed under ir-band-area;
 #: canonicalised AWAY under ir-absorbance, where an explicit value is refused.
 BAND_DEFAULTS: dict[str, object] = {
-    # rubberband stays the default on evidence, not habit: joint-spline was tried as the
-    # default on 2026-09-23 (the principled choice once a likelihood exists, since its
-    # coefficients enter the covariance) and on the 2054 export the six-basis spline and
-    # the ~100 cm-1-wide 1849 band are degenerate -- masked-Hessian condition 1.4e14,
-    # projected gradients to 69 against 0.09, an FD audit at 0.61, and every profile
-    # finding a lower chi-square than the fit (reference moved). A baseline that is not
-    # identifiable jointly with the bands is not a better default; it stays available.
-    "baseline": "rubberband",
+    # joint-spline is the default (PI ruling, 2026-11-11; a contract change): a smooth
+    # baseline fitted WITH the bands, so its coefficients enter the covariance and the
+    # band's Lorentzian wings are not removed as baseline -- the rubberband (a lower
+    # envelope) passes through the wings, and on a band with no neighbour it read the
+    # area several per cent low. Known risk, kept in view: on a measured run with one
+    # very broad band the spline and that band were nearly degenerate (an
+    # ill-conditioned masked Hessian, a failed FD audit, profiles below the fit). The
+    # certificates and the audit report that case; rubberband stays one parameter away.
+    "baseline": "joint-spline",
     "solver": "trf-jax",
     "warm_start": "none",
     "stride": 1,
@@ -85,6 +86,10 @@ SPLINE_DEFAULTS = {"baseline_bases": 6}
 INTEGERS = {"stride", "baseline_iterations", "baseline_bases"}
 CANONICALISED_AWAY_AT = {"smoothness": 0.0}
 OPTIONAL_WINDOWS = ("frames", "window_cm1")
+#: The --param keys this implementation reads (the SDK refuses any other by name).
+KNOWN_PARAMETERS = frozenset({"sensor_model", "interpolation", "floor_policy", "noise_frames",
+                              *BAND_DEFAULTS, *ASLS_DEFAULTS, *SPLINE_DEFAULTS,
+                              *CANONICALISED_AWAY_AT, *OPTIONAL_WINDOWS})
 
 CORRECTION_ABSORBANCE = "beer_lambert_absorbance"
 CORRECTION_BANDS = "pseudo_voigt_band_fit"
@@ -143,7 +148,8 @@ def _hashed(args, params: dict) -> dict:
     is recorded exactly where it is made and an inert value cannot fork an id.
     The declared parameters this implementation does not vary
     (``interpolation``, ``floor_policy``) are hashed at their canonical value and
-    refused at run time at any other -- never hashed unread (fragile 47).
+    refused at run time at any other -- never hashed unread: a hashed
+    parameter the code ignores gives two ids to one computation.
     """
     out = dict(params)
     # ir-absorbance is the default: the stage every IR analysis enters by, and the
@@ -173,7 +179,8 @@ def _hashed(args, params: dict) -> dict:
 
 def _validate(P: dict) -> None:
     """Every refusal, before any work. Explicit unimplemented values are refused
-    rather than silently mapped to what is implemented (fragile 19)."""
+    rather than silently mapped to what is implemented, so an id never
+    claims a treatment the run did not apply."""
     sm = P["sensor_model"]
     if sm not in SENSOR_MODELS:
         raise ToolError(f"sensor_model={sm!r} is not one this implementation knows; known: {SENSOR_MODELS}")
@@ -220,8 +227,9 @@ def _validate(P: dict) -> None:
             if name in P and P["baseline"] != "joint-spline":
                 raise ToolError(f"{name} applies to baseline=joint-spline only (baseline is {P['baseline']!r})")
         if P["solver"] == "slsqp-reference" and P["baseline"] == "joint-spline":
-            raise ToolError("slsqp-reference is the walkthrough verbatim and has no jointly fitted baseline; "
-                            "use solver=trf-jax with baseline=joint-spline")
+            raise ToolError("slsqp-reference is the walkthrough verbatim and has no jointly fitted baseline, "
+                            "and joint-spline is the default baseline: pass baseline=rubberband (the "
+                            "walkthrough's) with solver=slsqp-reference, or use solver=trf-jax")
     for name in OPTIONAL_WINDOWS:
         if name in P:
             _parse_window(name, P[name])
@@ -269,11 +277,49 @@ def _applied(document: dict) -> set[str]:
     return {c.get("name") for c in (document.get("corrections_applied") or [])}
 
 
-def _tool_block() -> dict:
-    # version is the CONTRACT semver (the schema's pattern); the code's digest is source_digest.
-    return {"name": DECLARED, "version": __version__, "spoke": SPOKE,
-            "source_digest": CALIBRATE.identity.digest, "git_sha": CALIBRATE.identity.git_sha(),
-            "conforming": True, "libraries": CALIBRATE.identity.libraries_record()}
+#: Fields of the input record that are NOT true of the output, so a derived
+#: record does not carry them. `maturity` and `stewards` say how much weight a
+#: record bears and who answers for it: a review of the spectra is not a review of
+#: what was computed from them. `notes` is the narrative of the measurement and
+#: stays with the measurement, which the derived record cites -- and tcat-ingest
+#: does not hash it, so copying it here would put unhashed text into this
+#: artifact's bytes. `provenance` is the input's own.
+NOT_INHERITED = frozenset({"maturity", "stewards", "notes", "provenance"})
+
+
+def _inherit(document: dict) -> dict:
+    """What a derived record takes from the record it was computed from."""
+    return {k: v for k, v in document.items() if k not in NOT_INHERITED}
+
+
+def _source_sentence(document: dict, artifact_id: str) -> str:
+    return (f"Computed from dataset {document.get('dataset_id')} (artifact {artifact_id}). The "
+            "narrative of the measurement -- pretreatment, deviations, why a run was flagged -- "
+            "is in that record's notes and is not repeated here.")
+
+
+def _commit_dataset(ctx: RunContext, derived: dict) -> None:
+    """Validate the derived record, then write it.
+
+    Its `provenance` is this artifact's own id. The record the SDK commits beside
+    the document, in the same atomic rename, IS the provenance, stamped from the
+    code that ran; repeating it inline would need a wall-clock `created_at` in a
+    payload whose id promises fixed bytes. This function's predecessor instead
+    spread the INPUT's inline record under this tool's block -- inheriting that
+    record's timestamp, notes and autonomy level, and failing with a TypeError on
+    a dataset whose provenance is the bare id the data standard also allows.
+
+    The declaration says the output validates against `dataset`, so a record
+    that does not is refused here and nothing is committed.
+    """
+    from tcat_data import validate_dataset
+
+    derived["provenance"] = ctx.artifact_id
+    report = validate_dataset(derived)
+    if not report.ok:
+        raise ToolError("the derived dataset record does not validate against the data standard, so "
+                        f"nothing is committed:\n{report.render()}")
+    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
 
 
 def _entries(workdir: Path, names: list[str], **extra_by_name) -> list[dict]:
@@ -287,17 +333,6 @@ def _entries(workdir: Path, names: list[str], **extra_by_name) -> list[dict]:
         extra = extra_by_name.get(name.replace(".", "_"), {})
         out.append(ManifestEntry.from_file(workdir / name, repo_root=workdir, **extra).to_dict())
     return out
-
-
-def _provenance(document: dict, ctx: RunContext) -> dict:
-    return {
-        **document.get("provenance", {}),
-        "artifact_id": ctx.artifact_id,
-        "tool": _tool_block(),
-        "inputs": list(ctx.inputs),
-        "parameters": dict(ctx.parameters),
-        "durability": ctx.durability,
-    }
 
 
 def _select(arrays, params: dict):
@@ -346,6 +381,15 @@ def _absorbance(ctx: RunContext, routed) -> None:
     # Tie the cited artifact to the bytes used: the calibration records the sha256
     # of the reference as a %.5f CSV; recompute it from the array in hand.
     expected = ((cal.get("extensions") or {}).get("reference_file") or {}).get("sha256")
+    if not expected:
+        # Used to log a WARNING and go on to mint a durable absorbance against a
+        # background nothing tied to the cited record. The citation is the audit trail
+        # of every absorbance; without the checksum it proves nothing.
+        raise ToolError(
+            f"calibration {cal.get('calibration_id')}: extensions.reference_file.sha256 is absent, so "
+            "nothing ties the container's reference spectrum to the record this absorbance would cite. "
+            "Record the sha256 of the reference as a two-column CSV (wavenumber_cm-1, "
+            "single_beam_intensity, five decimals) in the calibration.")
     if expected:
         text = "wavenumber_cm-1,single_beam_intensity\n" + "".join(
             f"{w:.5f},{r:.5f}\n" for w, r in zip(arrays.wavenumber, arrays.reference))
@@ -354,8 +398,6 @@ def _absorbance(ctx: RunContext, routed) -> None:
             raise ToolError("the container's reference_intensity does not hash to the reference the calibration "
                             f"cites ({got[:12]} vs {expected[:12]}); refusing to ratio against an unverified background")
         ctx.log("reference spectrum verified against the calibration's cited file")
-    else:
-        ctx.log("WARNING: the calibration cites no reference file hash; the container's reference is used unverified")
 
     from tcat_spectra.noise import estimate as estimate_noise
 
@@ -388,7 +430,7 @@ def _absorbance(ctx: RunContext, routed) -> None:
                          extra={"noise_sigma": noise.sigma, "sigma_reference": noise.sigma_reference})
     write_spectra(ctx.workdir / "absorbance.zarr.zip", out)
 
-    derived = dict(document)
+    derived = _inherit(document)
     derived["layer"] = "derived"
     derived["dataset_id"] = f"{document['dataset_id']}-abs"
     derived["calibration_ref"] = f"art://{cal['calibration_id']}"
@@ -418,12 +460,11 @@ def _absorbance(ctx: RunContext, routed) -> None:
                        "calibration names (the export's column 1). No baseline, no smoothing, no reordering.",
         "artifact_ref": f"art://{cal['calibration_id']}",
     }]
-    derived["provenance"] = _provenance(document, ctx)
-    derived["notes"] = ((document.get("notes") or "").strip()
-                        + "\n\nDERIVED by tcat-calibrate-ir (ir-absorbance): single-beam intensity to decadic "
-                          "absorbance against the cited reference. The baseline is deliberately NOT applied here; "
-                          "it is a modelling assumption hashed at the band stage.").strip()
-    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
+    derived["notes"] = ("DERIVED by tcat-calibrate-ir (ir-absorbance): single-beam intensity to decadic "
+                        "absorbance against the cited reference. The baseline is deliberately NOT applied here; "
+                        "it is a modelling assumption hashed at the band stage. "
+                        + _source_sentence(document, ctx.inputs[idx]))
+    _commit_dataset(ctx, derived)
     ctx.log(f"wrote absorbance.zarr.zip {A.shape} (range {A.min():.4f} .. {A.max():.4f})")
 
 
@@ -526,34 +567,105 @@ def _gas_temperature(ctx, spec, gas, mode, wn, A, anchors, sigma, rho):
     return replace(gas, T_fixed=T, width_fixed=width), rep
 
 
+def _band_tag(anchor: float) -> str:
+    """The name a band goes by: its anchor to the nearest cm-1. The free parameters of
+    band `t` are `mu_t`, `h_t` and `w_t`, and the table's columns are `area_t`, ..."""
+    return f"{anchor:.0f}"
+
+
 def _spec_bands(spec: dict):
-    """Anchors, centre boxes, width boxes and eta from a band model-spec."""
+    """Anchors, tags, centre and width boxes, height caps, eta and the line shape of a
+    band model-spec, every box paired with its band BY NAME and checked before any
+    frame is read. Each refusal names the specification and the parameter.
+
+    By name, not position: the free parameters of the band anchored at `a` are
+    `mu_<tag>`, `h_<tag>`, `w_<tag>` with tag `round(a)` -- the names tcat-peaks-ir
+    writes and a hand-written list uses. Pairing them by their order in
+    `free_parameters`, as this used to, gave a band its neighbour's box whenever the
+    list was not written in ascending wavenumber.
+
+    Centre and width need `bounds: [lower, upper]`, finite, lower < upper: an empty
+    or inverted box used to reach the solver and come back as its traceback. A
+    height's bounds are optional, because the fit bounds every height by the
+    FRAME's maximum, which a specification cannot know. When stated they are read:
+    the upper bound caps the height (whichever of it and the frame maximum is
+    lower), and the lower bound must be 0 -- a positive one asserts the band is
+    present in every frame, the clean surface included, which this fit does not
+    implement and must not silently drop.
+    """
+    sid = spec.get("spec_id")
     ext = spec.get("extensions") or {}
     bands = ext.get("bands")
     if not bands:
-        raise ToolError("the model-spec carries no extensions.bands; a band model needs anchors")
-    anchors = np.array([b["anchor_cm1"] for b in bands], dtype=float)
-    order = np.argsort(anchors)
-    anchors = anchors[order]
+        raise ToolError(f"model-spec {sid}: no extensions.bands; a band model needs anchors")
+    anchors = np.sort(np.array([b["anchor_cm1"] for b in bands], dtype=float))
+    tags = [_band_tag(a) for a in anchors]
+    clash = sorted({t for t in tags if tags.count(t) > 1})
+    if clash:
+        raise ToolError(
+            f"model-spec {sid}: bands at {[float(a) for a in anchors if _band_tag(a) in clash]} cm-1 "
+            f"share the name(s) {clash}. A band's parameters and table columns are named by its "
+            "anchor to the nearest cm-1, so two bands within 1 cm-1 would overwrite each other's "
+            "columns. Merge them or move one.")
     free = {f["name"]: f for f in spec.get("free_parameters", [])
             if f["name"].startswith(("mu_", "h_", "w_"))}
-    p = len(anchors)
-    if len(free) != 3 * p:
-        raise ToolError(f"free_parameters lists {len(free)} band entries for {p} bands; expected 3 per band")
-    names = list(free)
-    mu = [free[n] for n in names if n.startswith("mu_")]
-    w = [free[n] for n in names if n.startswith("w_")]
-    if len(mu) != p or len(w) != p:
-        raise ToolError("free_parameters must name mu_*, h_* and w_* for every band")
-    centre_bounds = np.array([m["bounds"] for m in mu], dtype=float)[order]
-    fwhm_bounds = np.array([x["bounds"] for x in w], dtype=float)[order]
+    expected = {f"{kind}_{t}" for t in tags for kind in ("mu", "h", "w")}
+    missing, stray = sorted(expected - set(free)), sorted(set(free) - expected)
+    if missing or stray:
+        raise ToolError(
+            f"model-spec {sid}: the band parameters do not name the bands. Bands {tags} need "
+            "mu_<tag>, h_<tag> and w_<tag> each (tag = the anchor to the nearest cm-1)"
+            + (f"; missing {missing}" if missing else "") + (f"; not a band of this spec {stray}" if stray else "")
+            + ". Pairing is by name, never by position.")
+
+    what = {"mu": "centre", "h": "height", "w": "width (FWHM)"}
+    problems = []
+
+    def box(name, optional=False):
+        bounds = free[name].get("bounds")
+        if bounds is None and optional:
+            return None
+        try:
+            lo, hi = (float(b) for b in bounds)
+        except (TypeError, ValueError):
+            problems.append(f"`{name}`: bounds {bounds!r} are not a [lower, upper] pair of numbers")
+            return None
+        kind, band = name.split("_", 1)
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            state = ("not finite" if not (math.isfinite(lo) and math.isfinite(hi))
+                     else "empty" if lo == hi else "inverted")
+            problems.append(f"`{name}` (the {what[kind]} of band {band}): bounds [{lo}, {hi}] are {state}")
+            return None
+        if kind == "h" and lo != 0.0:
+            problems.append(f"`{name}` (the height of band {band}): lower bound {lo} is not 0. A positive "
+                            "lower bound says the band is present in every frame; this fit does not "
+                            "implement it. Give 0, or omit the height's bounds")
+            return None
+        return lo, hi
+
+    centre = [box(f"mu_{t}") for t in tags]
+    width = [box(f"w_{t}") for t in tags]
+    height = [box(f"h_{t}", optional=True) for t in tags]
+    if problems:
+        raise ToolError(
+            f"model-spec {sid}: {len(problems)} free parameter(s) have a box no fit can "
+            "use (a bounded fit needs lower < upper):\n  " + "\n  ".join(problems)
+            + f"\nThe specification's anchors are {[float(a) for a in anchors]} cm-1. Nothing was fitted. "
+            "Give each band a centre box and a width box with room in them: by hand in the specification, "
+            "or by re-running tcat-peaks-ir with a current build, which sizes a lone band's boxes from a "
+            "declared spacing.")
+    centre_bounds = np.array(centre, dtype=float)
+    fwhm_bounds = np.array(width, dtype=float)
+    height_cap = (None if all(h is None for h in height)
+                  else np.array([np.inf if h is None else h[1] for h in height], dtype=float))
     eta = float((ext.get("lineshape") or {}).get("eta", 0.5))
     profile = (ext.get("lineshape") or {}).get("profile", "pseudo_voigt")
     spec_shape = {"pseudo_voigt": "pseudo-voigt", "pseudo-voigt": "pseudo-voigt", "free_eta": "free-eta",
                   "free-eta": "free-eta", "split": "split", "split_pseudo_voigt": "split"}.get(profile)
     if spec_shape is None:
-        raise ToolError(f"line shape {profile!r} is not implemented; known: pseudo_voigt, free_eta, split")
-    return anchors, centre_bounds, fwhm_bounds, eta, spec_shape
+        raise ToolError(f"model-spec {sid}: line shape {profile!r} is not implemented; known: pseudo_voigt, "
+                        "free_eta, split")
+    return anchors, tags, centre_bounds, fwhm_bounds, height_cap, eta, spec_shape
 
 
 def _write_table(path: Path, columns: dict[str, np.ndarray]) -> None:
@@ -600,7 +712,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
     frames = frames[:: P["stride"]]
     wn = arrays.wavenumber[wn_mask]
     A = arrays.values[np.ix_(frames, np.flatnonzero(wn_mask))]
-    anchors, centre_bounds, fwhm_bounds, eta, spec_shape = _spec_bands(spec)
+    anchors, tags, centre_bounds, fwhm_bounds, height_cap, eta, spec_shape = _spec_bands(spec)
     from tcat_spectra.lineshape import Shape
     shape = Shape(spec_shape if P["lineshape"] == "spec" else P["lineshape"])
     ne = shape.n_extra(len(anchors))
@@ -642,9 +754,10 @@ def _band_areas(ctx: RunContext, routed) -> None:
             f"weighting={P['weighting']}" + (f" (rho {rho:.3f})" if sigma is not None else ""))
     if P["solver"] == "slsqp-reference":
         fits = [fit_frame_slsqp(wn, Y[i], anchors, eta=eta, centre_bounds=centre_bounds,
-                                fwhm_bounds=fwhm_bounds) for i in range(len(frames))]
+                                fwhm_bounds=fwhm_bounds, height_cap=height_cap) for i in range(len(frames))]
     else:
         fits = fit_frames_trf(wn, Y, anchors, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
+                              height_cap=height_cap,
                               basis=basis, gas=gas, sigma=sigma, rho=rho, warm_start=P["warm_start"], shape=shape)
     thetas = np.array([f.theta for f in fits])
     converged = np.array([f.converged for f in fits])
@@ -655,7 +768,8 @@ def _band_areas(ctx: RunContext, routed) -> None:
         from tcat_spectra.coupled import fit_frames_coupled
 
         cf = fit_frames_coupled(wn, Y, anchors, fits, smoothness=float(P["smoothness"]), eta=eta,
-                                centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, basis=basis, gas=gas,
+                                centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds, height_cap=height_cap,
+                                basis=basis, gas=gas,
                                 sigma=sigma, rho=rho, ftol=1e-6, xtol=1e-6, gtol=1e-6, shape=shape)
         fits = cf.fits
         thetas = np.array([f.theta for f in fits])
@@ -673,7 +787,6 @@ def _band_areas(ctx: RunContext, routed) -> None:
     resolution = np.array([resolution_scores(wn, f.theta, eta, shape=shape, extra=f.shape_params) for f in fits])
 
     # --- the table: one row per frame, one column per band per quantity ------
-    tags = [f"{a:.0f}" for a in anchors]
     cols: dict[str, np.ndarray] = {"frame": arrays.frame[frames]}
     channels: dict[str, dict] = {
         "frame": {"units": "1", "quantity": "frame_index",
@@ -796,6 +909,11 @@ def _band_areas(ctx: RunContext, routed) -> None:
         **({"coupling": coupling} if coupling else {}),
         "assignment": _assignment(cols, tags, anchors, gas, fits, sigma is not None),
         "solver": {"name": P["solver"], "warm_start": P["warm_start"], "converged": int(converged.sum()),
+                   # Frames whose exact trust-region step failed its SVD and were re-solved
+                   # with lsmr (tcat_spectra.bandfit.fit_frames_trf); their `converged` is
+                   # the retry's own.
+                   "frames_lsmr_after_svd_failure": int(sum(
+                       getattr(f, "trust_region_solver", "exact") != "exact" for f in fits)),
                    "worst_projected_gradient": float(max(f.grad_norm for f in fits)),
                    "median_nfev": float(np.median([f.n_steps for f in fits]))},
         "per_band": [{"anchor_cm1": float(anchors[j]), "mean_area": float(cols[f"area_{tags[j]}"].mean()),
@@ -809,7 +927,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
     if P["sensitivity"] == "ift" and coupling is not None:
         # The IFT differentiates a PER-FRAME optimum; a coupled optimum is stationary for
         # the penalised joint objective, not for any frame alone, so the per-frame tangents
-        # are wrong there (measured: FD audit gaps 0.03-0.24 against 1e-3 uncoupled). The
+        # are wrong there (measured: FD audit gaps orders of magnitude above the uncoupled ones). The
         # coupled system's own sensitivities are owed; until then say so rather than mint.
         report["sensitivity"] = {"method": "none", "jacobian_source": "none",
                                  "reason": "not computed for a coupled fit: the per-frame optimum the IFT "
@@ -819,7 +937,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
         sigma_ref = np.asarray(arrays.extra["sigma_reference"])[wn_mask] if "sigma_reference" in arrays.extra else None
         report["sensitivity"], more = _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P,
                                                    hyper, gas=gas, sigma=sigma, rho=rho, basis=basis,
-                                                   sigma_reference=sigma_ref, shape=shape)
+                                                   sigma_reference=sigma_ref, shape=shape, height_cap=height_cap)
         for j in range(p):
             if f"area_sigma_marginal_{tags[j]}" in more:
                 key = f"area_sigma_marginal_{tags[j]}"
@@ -833,7 +951,7 @@ def _band_areas(ctx: RunContext, routed) -> None:
     _write_table(ctx.workdir / "band_areas.csv", cols)
 
     # --- the dataset document ------------------------------------------------
-    derived = dict(document)
+    derived = _inherit(document)
     derived["layer"] = "derived"
     derived["dataset_id"] = f"{document['dataset_id']}-bands"
     derived["channels"] = channels
@@ -855,18 +973,18 @@ def _band_areas(ctx: RunContext, routed) -> None:
                         f"within its boxes by {P['solver']}; areas from the closed form {float(area_constant(eta)):.4f} h w."),
         "artifact_ref": f"art://{ctx.inputs[sidx]}",
     }]
-    derived["provenance"] = _provenance(document, ctx)
-    derived["notes"] = ((document.get("notes") or "").strip()
-                        + f"\n\nDERIVED by tcat-calibrate-ir (ir-band-area): per-band integrated areas, heights, widths, "
-                          f"centres and resolution scores versus frame, one row per fitted frame. Areas are proportional "
-                          f"to the amount of the absorbing species only up to unknown extinction coefficients (ir-coverage). "
-                          f"report.json carries the convergence certificates and, under sensitivity=ift, d(area)/d(assumption).").strip()
-    (ctx.workdir / "dataset.json").write_text(json.dumps(derived, indent=2) + "\n", encoding="utf-8")
+    derived["notes"] = ("DERIVED by tcat-calibrate-ir (ir-band-area): per-band integrated areas, heights, widths, "
+                        "centres and resolution scores versus frame, one row per fitted frame. Areas are proportional "
+                        "to the amount of the absorbing species only up to unknown extinction coefficients (ir-coverage). "
+                        "report.json carries the convergence certificates and, under sensitivity=ift, d(area)/d(assumption). "
+                        + _source_sentence(document, ctx.inputs[idx]))
+    _commit_dataset(ctx, derived)
     ctx.log(f"wrote band_areas.csv ({len(frames)} rows, {len(cols)} columns) and report.json")
 
 
 def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, P, hyper, *, gas=None,
-                 sigma=None, rho=0.0, basis=None, sigma_reference=None, shape=None) -> tuple[dict, dict]:
+                 sigma=None, rho=0.0, basis=None, sigma_reference=None, shape=None,
+                 height_cap=None) -> tuple[dict, dict]:
     """d(area)/d(assumption) per frame and band, by the IFT, FD-audited on a few frames;
     the marginal area sigma from those sensitivities under MARGINAL_PRIORS; and a
     profile-likelihood audit of the linearised interval on the audit frames.
@@ -905,8 +1023,8 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             B[xi, s[k + 1]] += t
             d_A[i] = d_y[i] @ (eye - B)
     elif P["baseline"] == "asls":
-        # One jit+vmap over frames, chunked; was a Python loop at 0.33 s/frame
-        # (12 of the campaign notebook's 16 minutes). Same numbers to 1e-10.
+        # One jit+vmap over frames, chunked; was a Python loop that took most of
+        # a notebook's run time. Same numbers to 1e-10.
         d_A, d_lam, d_p = batched_asls_chain(A, d_y, lam=hyper["lam"], p=hyper["p"], n_iter=hyper["n_iter"])
         extra = {"d_area_d_baseline_lambda": d_lam, "d_area_d_baseline_p": d_p}
     else:
@@ -941,7 +1059,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
     # The refit STARTS FROM THE AUDITED OPTIMUM. A finite difference is a local
     # statement; a refit from the cold start can land in another basin on one side of
     # the perturbation and not the other, and the "derivative" across two basins is a
-    # discontinuity (measured on a split fit: every band's gap 0.14-1.5 on one frame,
+    # discontinuity (measured on a split fit: every band's gap of order one on one frame,
     # from the cold start alone). Restarting at the optimum is also what makes the
     # audit test the tangent rather than the optimiser's path.
     for i in audit_frames:
@@ -949,14 +1067,14 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             def refit(ph, i=i):
                 return fit_frames_trf(wn, Y[i][None], anchors, eta=float(ph["eta"]), centre_bounds=centre_bounds,
                                       fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape,
-                                      start=fits[i].u, workers=0)[0].areas
+                                      height_cap=height_cap, start=fits[i].u, workers=0)[0].areas
             fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"eta": np.asarray(eta)}, ["eta"], rel_step=2e-3)["eta"]
             predicted[f"frame_{int(i)}"] = d_eta[i]
         else:
             def refit(ph, i=i):
                 return fit_frames_trf(wn, (Y[i] * float(ph["scale"]))[None], anchors, eta=eta, centre_bounds=centre_bounds,
                                       fwhm_bounds=fwhm_bounds, gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape,
-                                      start=fits[i].u, workers=0)[0].areas
+                                      height_cap=height_cap, start=fits[i].u, workers=0)[0].areas
             fd[f"frame_{int(i)}"] = fd_refit_check(refit, None, {"scale": np.asarray(1.0)}, ["scale"], rel_step=2e-3)["scale"]
             predicted[f"frame_{int(i)}"] = d_y[i] @ Y[i]
     source, audit = verdict(predicted, fd, tol=0.05, inert={f"frame_{int(i)}": fits[i].inert_bands() for i in audit_frames})
@@ -1002,7 +1120,7 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
             row = {}
             for j in range(p):
                 pr = profile_area(wn, Y[i], anchors, j, f, eta=eta, centre_bounds=centre_bounds, fwhm_bounds=fwhm_bounds,
-                                  gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape)
+                                  gas=gas, sigma=sigma, rho=rho, basis=basis, shape=shape, height_cap=height_cap)
                 lin = 1.96 * float(f.area_sigma[j])
                 row[f"{anchors[j]:.0f}"] = {
                     "area": float(f.areas[j]), "linear_half_width": lin,
@@ -1020,8 +1138,8 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
                 + (f"median {np.median(ratios):.2f}, range {min(ratios):.2f}-{max(ratios):.2f}" if ratios else "n/a")
                 + ("; REFERENCE MOVED" if any(b["reference_moved"] for r in profiles.values() for b in r.values()) else ""))
 
-    # Full resolution for every frame is 1999 x 7 x 778 doubles = 87 MB and does
-    # not compress (measured 82 MB): keep it for every 20th frame, keep the frame
+    # Full resolution for every frame is frames x bands x wavenumbers doubles (tens
+    # of MB on a typical run) and does not compress: keep it for every 20th frame, keep the frame
     # mean at full resolution, and keep the 25 cm-1 bins for every frame.
     keep = np.arange(0, F, 20)
     write_arrays(ctx.workdir / "sensitivity.zarr.zip", {
@@ -1077,6 +1195,19 @@ def _sensitivity(ctx, wn, A, Y, fits, anchors, centre_bounds, fwhm_bounds, eta, 
 # ------------------------------------------------------------------- tool
 
 def _calibrate(ctx: RunContext) -> None:
+    """The tool body. A library failure -- the spectra library raises ValueError
+    (including its BoxError) and KeyError for an input it cannot use -- leaves as a
+    ToolError naming the cause (exit 2, no traceback, nothing committed): it is a
+    statement about an input, not a crash in this tool."""
+    try:
+        _calibrate_body(ctx)
+    except ToolError:
+        raise
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise ToolError(f"cannot calibrate {ctx.inputs[0]}: {type(exc).__name__}: {exc}") from exc
+
+
+def _calibrate_body(ctx: RunContext) -> None:
     _validate(ctx.parameters)
     routed = _route(ctx)
     if ctx.parameters["sensor_model"] == "ir-absorbance":
@@ -1103,6 +1234,9 @@ CALIBRATE = Tool(
     max_inputs=5,
     add_arguments=_arguments,
     hashed_parameters=_hashed,
+    # Every --param key this implementation reads; any other is refused by name
+    # before an id is computed, rather than hashed and ignored.
+    known_parameters=KNOWN_PARAMETERS,
     artifact_name=_name,
     default_durability="durable",
     notes="tcat-calibrate-ir. Inputs routed by document kind: one dataset, plus an ir_reference calibration "

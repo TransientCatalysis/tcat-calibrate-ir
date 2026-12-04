@@ -97,8 +97,13 @@ def test_our_hashed_parameters_match_the_declaration():
     coupled = set(TOOL.hashed_parameters(band_args, {"sensor_model": "ir-band-area", "smoothness": "1000"}))
     assert "smoothness" in coupled
     assert set(ASLS_DEFAULTS) | set(SPLINE_DEFAULTS) <= declared
-    # Under the default baseline the AsLS and spline hyperparameters are canonicalised away.
-    assert not (set(ASLS_DEFAULTS) | set(SPLINE_DEFAULTS)) & band
+    # Under the default baseline (joint-spline, since 2026-11-11) the spline's basis
+    # count is hashed and the AsLS hyperparameters are canonicalised away.
+    assert BAND_DEFAULTS["baseline"] == "joint-spline"
+    assert set(SPLINE_DEFAULTS) <= band
+    assert not set(ASLS_DEFAULTS) & band
+    rubber = set(TOOL.hashed_parameters(band_args, {"sensor_model": "ir-band-area", "baseline": "rubberband"}))
+    assert not (set(ASLS_DEFAULTS) | set(SPLINE_DEFAULTS)) & rubber
 
     abs_args = parser.parse_args(["--in", "canon-x-2026-01-01-abcdef", "--in", "cal-x-2026-01-01-abcdef", "--dry-run"])
     absorbance = set(TOOL.hashed_parameters(abs_args, {}))
